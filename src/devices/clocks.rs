@@ -1,0 +1,286 @@
+//! The clocks: HP_SYS_CLKRST (0x500E_6000), whose dividers give the CPU,
+//! memory, system and APB clocks and whose selections give the timer groups'
+//! clocks; LP_AON_CLKRST (0x5011_1000), whose HP_CLK_CTRL picks the root of
+//! the high-power clocks and whose RESET_CAUSE tells why the chip started;
+//! and the analog I2C master (LP_I2C_ANA_MST, 0x5012_4000), through which
+//! the firmware sets the PLLs up: its transfers end at once, and the
+//! registers of the analog blocks behind it keep what is written.
+//!
+//! The crystal runs at 40 MHz, RC_FAST at 20 MHz. The CPU PLL (CPLL) runs at
+//! the crystal times its feedback divider (block 0x67, register 3) over its
+//! reference divider plus one (register 2, bits 3:0); 400 MHz while the
+//! divider is zero. The PLL calibrations end at once. Only the frequencies
+//! are modelled; the clock gates and resets keep what is written.
+
+use std::collections::HashMap;
+
+use super::regfile::RegFile;
+
+pub const XTAL_HZ: u64 = 40_000_000;
+pub const RC_FAST_HZ: u64 = 20_000_000;
+pub const PLL_F80M_HZ: u64 = 80_000_000;
+pub const SPLL_HZ: u64 = 480_000_000;
+pub const RC_SLOW_HZ: u64 = 136_000;
+pub const XTAL32K_HZ: u64 = 32_768;
+/// The CPU PLL before the firmware sets it.
+const CPLL_DEFAULT_HZ: u64 = 400_000_000;
+
+// HP_SYS_CLKRST
+const ROOT_CLK_CTRL0: u32 = 0x04;
+const ROOT_CLK_CTRL1: u32 = 0x08;
+const ROOT_CLK_CTRL2: u32 = 0x0C;
+const SOC_CLK_CTRL0: u32 = 0x14;
+const PERI_CLK_CTRL20: u32 = 0x94;
+const PERI_CLK_CTRL21: u32 = 0x98;
+const ANA_PLL_CTRL0: u32 = 0xBC;
+const HP_RST_EN0: u32 = 0xC0;
+/// ROOT_CLK_CTRL0's SOC_CLK_DIV_UPDATE, which clears once the new dividers
+/// apply.
+const SOC_CLK_DIV_UPDATE: u32 = 1 << 4;
+/// ANA_PLL_CTRL0's CAL_END bits: PLLA, the CPU PLL, the SDIO PLL, the
+/// system PLL and the MSPI PLL.
+const CAL_END: u32 = 0x155;
+
+// LP_AON_CLKRST
+const RESET_CAUSE: u32 = 0x10;
+const HP_CLK_CTRL: u32 = 0x40;
+/// RESET_CAUSE: a power-on reset (1) for the LP core (bits 5:0), the first
+/// HP core (12:7) and the second (19:14).
+const POWER_ON: u32 = 1 | (1 << 7) | (1 << 14);
+
+// LP_I2C_ANA_MST
+const I2C0_CTRL: u32 = 0x00;
+const I2C1_CTRL: u32 = 0x04;
+const I2C_BUSY: u32 = 1 << 25;
+const I2C_WRITE: u32 = 1 << 24;
+
+/// The CPU PLL's analog block and its registers.
+const CPLL_BLOCK: u8 = 0x67;
+const CPLL_REF_DIV: u8 = 2;
+const CPLL_DIV: u8 = 3;
+/// The MSPI PLL's (MPLL) analog block and its divider register: DIV (7:3),
+/// REF_DIV (2:0).
+const MPLL_BLOCK: u8 = 0x63;
+const MPLL_DIV: u8 = 2;
+
+/// The frequencies the clock tree gives, Hz.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Freqs {
+    pub cpu: u64,
+    pub mem: u64,
+    pub sys: u64,
+    pub apb: u64,
+    /// The sources of the timer groups' timers (group, timer), before their
+    /// prescalers.
+    pub timg: [[u64; 2]; 2],
+    /// The clock the timer groups' RTC calibration measures.
+    pub calibration: u64,
+}
+
+impl Freqs {
+    /// One period of `hz`, picoseconds.
+    pub fn period(hz: u64) -> u64 {
+        super::PS_PER_S / hz.max(1)
+    }
+}
+
+pub struct Clocks {
+    hp: RegFile,
+    aon: RegFile,
+    ana: RegFile,
+    /// The analog blocks' registers: (block, register) to value.
+    regi2c: HashMap<(u8, u8), u8>,
+}
+
+impl Default for Clocks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn hp_resets() -> RegFile {
+    RegFile::with(&[
+        // the CLIC, CPU, TCM and L1 cache clocks of the first core on
+        (SOC_CLK_CTRL0, 0xAF),
+        // the second core held in reset
+        (HP_RST_EN0, 1 << 8),
+    ])
+}
+
+fn aon_resets() -> RegFile {
+    RegFile::with(&[(HP_CLK_CTRL, 0x1FFF_FFFC), (RESET_CAUSE, POWER_ON)])
+}
+
+impl Clocks {
+    pub fn new() -> Self {
+        Self {
+            hp: hp_resets(),
+            aon: aon_resets(),
+            ana: RegFile::default(),
+            regi2c: HashMap::new(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.hp = hp_resets();
+        self.aon = aon_resets();
+        self.ana = RegFile::default();
+    }
+
+    /// An analog block's register, 0 until written.
+    fn regi2c(&self, block: u8, reg: u8) -> u64 {
+        u64::from(self.regi2c.get(&(block, reg)).copied().unwrap_or(0))
+    }
+
+    /// The CPU PLL, Hz.
+    pub fn cpll(&self) -> u64 {
+        let div = self.regi2c(CPLL_BLOCK, CPLL_DIV);
+        let ref_div = self.regi2c(CPLL_BLOCK, CPLL_REF_DIV) & 0xF;
+        if div == 0 {
+            CPLL_DEFAULT_HZ
+        } else {
+            XTAL_HZ * div / (ref_div + 1)
+        }
+    }
+
+    /// The MSPI PLL, Hz: the crystal times DIV + 1 over REF_DIV + 1.
+    pub fn mpll(&self) -> u64 {
+        let v = self.regi2c(MPLL_BLOCK, MPLL_DIV);
+        XTAL_HZ * ((v >> 3) + 1) / ((v & 7) + 1)
+    }
+
+    pub fn freqs(&self) -> Freqs {
+        // HP_ROOT_CLK_SRC_SEL (1:0): 0 the crystal, 1 the CPU PLL, 2 RC_FAST
+        let root = match self.aon.get(HP_CLK_CTRL) & 3 {
+            1 => self.cpll(),
+            2 => RC_FAST_HZ,
+            _ => XTAL_HZ,
+        };
+        let field = |reg: u32, shift: u32| u64::from((self.hp.get(reg) >> shift) & 0xFF) + 1;
+        // CPU_CLK_DIV_NUM (12:5); MEM_CLK_DIV_NUM (7:0) and SYS_CLK_DIV_NUM
+        // (31:24) of ROOT_CLK_CTRL1; APB_CLK_DIV_NUM (23:16) of ROOT_CLK_CTRL2
+        let cpu = root / field(ROOT_CLK_CTRL0, 5);
+        let mem = cpu / field(ROOT_CLK_CTRL1, 0);
+        let sys = mem / field(ROOT_CLK_CTRL1, 24);
+        let apb = sys / field(ROOT_CLK_CTRL2, 16);
+        // the timers' source selections: 0 the crystal, 1 RC_FAST, 2 PLL_F80M
+        let source = |reg: u32, shift: u32| match (self.hp.get(reg) >> shift) & 3 {
+            1 => RC_FAST_HZ,
+            2 => PLL_F80M_HZ,
+            _ => XTAL_HZ,
+        };
+        // the calibration's clock, TIMERGRP0_TGRT_CLK_SRC_SEL (3:0): 0 the
+        // MSPI PLL, 1 the system PLL, 2 the CPU PLL, 7 RC_FAST,
+        // 10 the 32 kHz crystal, RC_SLOW for the other values; its divider
+        // is not applied
+        let calibration = match self.hp.get(PERI_CLK_CTRL21) & 0xF {
+            0 => self.mpll(),
+            1 => SPLL_HZ,
+            2 => self.cpll(),
+            7 => RC_FAST_HZ,
+            10 => XTAL32K_HZ,
+            _ => RC_SLOW_HZ,
+        };
+        Freqs {
+            cpu,
+            mem,
+            sys,
+            apb,
+            timg: [
+                [source(PERI_CLK_CTRL20, 22), source(PERI_CLK_CTRL20, 25)],
+                [source(PERI_CLK_CTRL21, 20), source(PERI_CLK_CTRL21, 23)],
+            ],
+            calibration,
+        }
+    }
+
+    /// HP_SYS_CLKRST.
+    pub fn hp_read(&self, offset: u32) -> u32 {
+        match offset {
+            ANA_PLL_CTRL0 => self.hp.get(offset) | CAL_END,
+            o => self.hp.get(o),
+        }
+    }
+
+    pub fn hp_write(&mut self, offset: u32, value: u32) {
+        match offset {
+            ROOT_CLK_CTRL0 => self.hp.set(offset, value & !SOC_CLK_DIV_UPDATE),
+            o => self.hp.set(o, value),
+        }
+    }
+
+    /// LP_AON_CLKRST.
+    pub fn aon_read(&self, offset: u32) -> u32 {
+        self.aon.get(offset)
+    }
+
+    pub fn aon_write(&mut self, offset: u32, value: u32) {
+        match offset {
+            RESET_CAUSE => {}
+            o => self.aon.set(o, value),
+        }
+    }
+
+    /// LP_I2C_ANA_MST.
+    pub fn ana_read(&self, offset: u32) -> u32 {
+        match offset {
+            // never busy
+            I2C0_CTRL | I2C1_CTRL => self.ana.get(offset) & !I2C_BUSY,
+            o => self.ana.get(o),
+        }
+    }
+
+    pub fn ana_write(&mut self, offset: u32, value: u32) {
+        match offset {
+            I2C0_CTRL | I2C1_CTRL => {
+                // SLAVE_ID (7:0), ADDR (15:8), WR_CNTL (24: 1 writes DATA,
+                // 23:16); a read leaves the register in DATA
+                let block = (value & 0xFF) as u8;
+                let reg = ((value >> 8) & 0xFF) as u8;
+                let mut word = value & !(I2C_BUSY | I2C_WRITE);
+                if value & I2C_WRITE != 0 {
+                    self.regi2c
+                        .insert((block, reg), ((value >> 16) & 0xFF) as u8);
+                } else {
+                    let data = self.regi2c.get(&(block, reg)).copied().unwrap_or(0);
+                    word = (word & !0x00FF_0000) | (u32::from(data) << 16);
+                }
+                self.ana.set(offset, word);
+            }
+            o => self.ana.set(o, value),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_core_runs_on_the_crystal_at_reset_then_on_the_cpu_pll() {
+        let mut clocks = Clocks::new();
+        assert_eq!(clocks.freqs().cpu, 40_000_000);
+        // the CPU PLL at 40 MHz × 10, the root on it, CPU / 1, memory / 2,
+        // system / 1, APB / 2
+        clocks.ana_write(I2C0_CTRL, 0x67 | (3 << 8) | I2C_WRITE | (10 << 16));
+        clocks.aon_write(HP_CLK_CTRL, 0x1FFF_FFFC | 1);
+        clocks.hp_write(ROOT_CLK_CTRL0, SOC_CLK_DIV_UPDATE);
+        clocks.hp_write(ROOT_CLK_CTRL1, 1);
+        clocks.hp_write(ROOT_CLK_CTRL2, 1 << 16);
+        let f = clocks.freqs();
+        assert_eq!(
+            (f.cpu, f.mem, f.sys, f.apb),
+            (400_000_000, 200_000_000, 200_000_000, 100_000_000)
+        );
+        assert_eq!(clocks.hp_read(ROOT_CLK_CTRL0) & SOC_CLK_DIV_UPDATE, 0);
+    }
+
+    #[test]
+    fn analog_registers_read_back_what_was_written() {
+        let mut clocks = Clocks::new();
+        clocks.ana_write(0, 0x66 | (5 << 8) | I2C_WRITE | (0xAB << 16));
+        clocks.ana_write(0, 0x66 | (5 << 8));
+        assert_eq!((clocks.ana_read(0) >> 16) & 0xFF, 0xAB);
+        assert_eq!(clocks.ana_read(0) & I2C_BUSY, 0);
+    }
+}

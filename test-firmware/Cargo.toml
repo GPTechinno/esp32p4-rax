@@ -1,0 +1,39 @@
+[package]
+name = "esp32p4-rax-test"
+description = "A test firmware for esp32p4-rax: esp-hal and esp-rtos with embassy on the ESP32-P4, a defmt log on UART0 or the USB Serial/JTAG port"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later"
+authors = ["Georges Palauqui <g.palauqui@gptechinno.com>"]
+publish = false
+
+# its own workspace, apart from the emulator's
+[workspace]
+
+[dependencies]
+esp-hal = { version = "1.3.0", features = ["defmt", "esp32p4", "unstable"] }
+esp-rtos = { version = "0.5.0", features = ["defmt", "embassy", "esp32p4"] }
+esp-bootloader-esp-idf = { version = "0.7.0", features = ["defmt", "esp32p4"] }
+esp-backtrace = { version = "0.21.0", features = ["defmt", "esp32p4", "panic-handler"] }
+esp-println = { version = "0.19.0", features = ["defmt-espflash", "esp32p4"], default-features = false }
+embassy-executor = { version = "0.10.0", features = ["defmt"] }
+embassy-time = { version = "0.5.1", features = ["defmt"] }
+defmt = "1.0"
+
+[profile.dev]
+opt-level = "s"
+
+[profile.release]
+codegen-units = 1
+debug = 2
+incremental = false
+lto = "fat"
+opt-level = "s"
+
+[features]
+default = ["log-uart"]
+# the log on UART0 (TX on GPIO37, 115200 baud), through the ROM's UART output
+log-uart = ["esp-println/uart"]
+# the log on the USB Serial/JTAG port
+log-usb = ["esp-println/jtag-serial"]
