@@ -411,8 +411,11 @@ impl Esp32p4 {
     }
 
     /// Runs for `duration` picoseconds of virtual time, or until an event.
+    /// What the board did since the last run (frames given to the EMAC,
+    /// ...) is taken in first.
     pub fn run_for(&mut self, duration: u64) -> Option<Event> {
         let end = self.now.saturating_add(duration);
+        self.service();
         while self.now < end {
             let target = self.next_event.map_or(end, |t| t.clamp(self.now + 1, end));
             let mut slice = 0;

@@ -1,6 +1,8 @@
 //! The clocks: HP_SYS_CLKRST (0x500E_6000), whose dividers give the CPU,
-//! memory, system and APB clocks and whose selections give the timer groups'
-//! clocks; LP_AON_CLKRST (0x5011_1000), whose HP_CLK_CTRL picks the root of
+//! memory, system and APB clocks, whose selections give the timer groups'
+//! and the I2C controllers' clocks, and whose HP_RST_EN1 holds the I2C
+//! controllers in reset; LP_AON_CLKRST (0x5011_1000), whose
+//! HP_SDMMC_EMAC_RST_CTRL holds the EMAC in reset, whose HP_CLK_CTRL picks the root of
 //! the high-power clocks and whose RESET_CAUSE tells why the chip started;
 //! and the analog I2C master (LP_I2C_ANA_MST, 0x5012_4000), through which
 //! the firmware sets the PLLs up: its transfers end at once, and the
@@ -30,10 +32,15 @@ const ROOT_CLK_CTRL0: u32 = 0x04;
 const ROOT_CLK_CTRL1: u32 = 0x08;
 const ROOT_CLK_CTRL2: u32 = 0x0C;
 const SOC_CLK_CTRL0: u32 = 0x14;
+const PERI_CLK_CTRL10: u32 = 0x40;
+const PERI_CLK_CTRL11: u32 = 0x44;
 const PERI_CLK_CTRL20: u32 = 0x94;
 const PERI_CLK_CTRL21: u32 = 0x98;
 const ANA_PLL_CTRL0: u32 = 0xBC;
 const HP_RST_EN0: u32 = 0xC0;
+const HP_RST_EN1: u32 = 0xC4;
+/// HP_RST_EN1's RST_EN_I2C0 and RST_EN_I2C1.
+const RST_EN_I2C: [u32; 2] = [1 << 22, 1 << 21];
 /// ROOT_CLK_CTRL0's SOC_CLK_DIV_UPDATE, which clears once the new dividers
 /// apply.
 const SOC_CLK_DIV_UPDATE: u32 = 1 << 4;
@@ -44,6 +51,11 @@ const CAL_END: u32 = 0x155;
 // LP_AON_CLKRST
 const RESET_CAUSE: u32 = 0x10;
 const HP_CLK_CTRL: u32 = 0x40;
+const HP_SDMMC_EMAC_RST_CTRL: u32 = 0x4C;
+/// HP_SDMMC_EMAC_RST_CTRL's RST_EN_EMAC, and FORCE_NORST_EMAC which
+/// overrides it.
+const RST_EN_EMAC: u32 = 1 << 30;
+const FORCE_NORST_EMAC: u32 = 1 << 31;
 /// RESET_CAUSE: a power-on reset (1) for the LP core (bits 5:0), the first
 /// HP core (12:7) and the second (19:14).
 const POWER_ON: u32 = 1 | (1 << 7) | (1 << 14);
@@ -75,6 +87,8 @@ pub struct Freqs {
     pub timg: [[u64; 2]; 2],
     /// The clock the timer groups' RTC calibration measures.
     pub calibration: u64,
+    /// The I2C controllers' clocks.
+    pub i2c: [u64; 2],
 }
 
 impl Freqs {
@@ -181,6 +195,22 @@ impl Clocks {
             10 => XTAL32K_HZ,
             _ => RC_SLOW_HZ,
         };
+        // the I2C controllers' clocks: I2C0_CLK_SRC_SEL (bit 0 of PERI_CLK_CTRL10)
+        // and I2C1_CLK_SRC_SEL (26), 0 the crystal, 1 RC_FAST; divided by
+        // I2C0_CLK_DIV_NUM (9:2) and I2C1_CLK_DIV_NUM (7:0 of PERI_CLK_CTRL11)
+        // plus one
+        let ctrl10 = self.hp.get(PERI_CLK_CTRL10);
+        let i2c_source = |bit: u32| {
+            if ctrl10 >> bit & 1 != 0 {
+                RC_FAST_HZ
+            } else {
+                XTAL_HZ
+            }
+        };
+        let i2c = [
+            i2c_source(0) / (u64::from((ctrl10 >> 2) & 0xFF) + 1),
+            i2c_source(26) / (u64::from(self.hp.get(PERI_CLK_CTRL11) & 0xFF) + 1),
+        ];
         Freqs {
             cpu,
             mem,
@@ -191,7 +221,18 @@ impl Clocks {
                 [source(PERI_CLK_CTRL21, 20), source(PERI_CLK_CTRL21, 23)],
             ],
             calibration,
+            i2c,
         }
+    }
+
+    /// Whether I2C controller `n` is held in reset.
+    pub fn i2c_in_reset(&self, n: usize) -> bool {
+        self.hp.get(HP_RST_EN1) & RST_EN_I2C[n] != 0
+    }
+
+    /// Whether the EMAC is held in reset.
+    pub fn emac_in_reset(&self) -> bool {
+        self.aon.get(HP_SDMMC_EMAC_RST_CTRL) & (RST_EN_EMAC | FORCE_NORST_EMAC) == RST_EN_EMAC
     }
 
     /// HP_SYS_CLKRST.
@@ -282,5 +323,21 @@ mod tests {
         clocks.ana_write(0, 0x66 | (5 << 8));
         assert_eq!((clocks.ana_read(0) >> 16) & 0xFF, 0xAB);
         assert_eq!(clocks.ana_read(0) & I2C_BUSY, 0);
+    }
+
+    #[test]
+    fn the_i2c_clocks_follow_their_sources_and_dividers() {
+        let mut clocks = Clocks::new();
+        assert_eq!(clocks.freqs().i2c, [XTAL_HZ, XTAL_HZ]);
+        // I2C0 on the crystal over 4, I2C1 on RC_FAST over 2
+        clocks.hp_write(PERI_CLK_CTRL10, (3 << 2) | (1 << 26));
+        clocks.hp_write(PERI_CLK_CTRL11, 1);
+        assert_eq!(clocks.freqs().i2c, [10_000_000, 10_000_000]);
+        clocks.hp_write(HP_RST_EN1, RST_EN_I2C[1]);
+        assert!(!clocks.i2c_in_reset(0) && clocks.i2c_in_reset(1));
+        clocks.aon_write(HP_SDMMC_EMAC_RST_CTRL, RST_EN_EMAC);
+        assert!(clocks.emac_in_reset());
+        clocks.aon_write(HP_SDMMC_EMAC_RST_CTRL, RST_EN_EMAC | FORCE_NORST_EMAC);
+        assert!(!clocks.emac_in_reset());
     }
 }

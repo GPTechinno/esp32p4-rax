@@ -7,7 +7,9 @@
 //! would (its RAM segments copied, its flash segments in the flash and
 //! mapped through the MMU) and starts it at its entry; [`Esp32p4::run_for`]
 //! runs it. A board around the chip reads what the firmware prints on
-//! UART0 and the USB Serial/JTAG port (see [`devices`]).
+//! UART0 and the USB Serial/JTAG port, puts devices on the I2C buses and a
+//! PHY on the Ethernet MAC's MDIO bus, carries the MAC's frames, and reads
+//! the GPIO levels (see [`devices`]).
 
 pub mod devices;
 pub mod machine;
