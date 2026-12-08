@@ -1,6 +1,6 @@
 [package]
 name = "esp32p4-rax-test"
-description = "A test firmware for esp32p4-rax: esp-hal and esp-rtos with embassy on the ESP32-P4, I2C, Ethernet with embassy-net, a defmt log on UART0 or the USB Serial/JTAG port"
+description = "A test firmware for esp32p4-rax: esp-hal and esp-rtos with embassy on the ESP32-P4, I2C, Ethernet with embassy-net, PSRAM and a MIPI DSI display, a defmt log on UART0 or the USB Serial/JTAG port"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
@@ -44,3 +44,6 @@ log-usb = ["esp-println/jtag-serial"]
 # the Ethernet test: a PHY at MDIO address 1 (the runner's `--net 1`), DHCP, a DNS query, a
 # TCP exchange with a host service
 net = ["dep:embassy-net", "dep:embedded-io-async", "dep:static_cell"]
+# the display test: PSRAM, a MIPI DSI panel at 480 x 480 on two lanes (its DCS commands, then
+# video mode from two frame buffers in PSRAM), a test pattern committed five times a second
+display = []

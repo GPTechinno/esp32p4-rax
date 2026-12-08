@@ -4,15 +4,20 @@
 //! the exceptions, the clocks.
 //!
 //! cargo run --release --example run -- [--rom FILE] [--ms N] [--flash MB]
-//!     [--i2c-regs ADDR]... [--net PHY_ADDR] [--realtime] [--trace-gpio]
-//!     [--unmodelled] [--trace-mmio] ELF
+//!     [--psram-mb N] [--i2c-regs ADDR]... [--net PHY_ADDR] [--dsi]
+//!     [--screen-png FILE] [--realtime] [--trace-gpio] [--unmodelled]
+//!     [--trace-mmio] ELF
 //!
 //! `--i2c-regs` puts a device of 256 byte registers at a 7-bit address on
 //! I2C1 and prints each transfer on that bus. `--net` puts a PHY at an MDIO
 //! address (link up, 100 Mb/s full duplex) and connects the Ethernet MAC to
 //! a router (DHCP 10.0.2.15, gateway and DNS 10.0.2.2, the host's resolver
-//! behind it, UDP and TCP through host sockets). `--realtime` keeps virtual
-//! time from running ahead of the wall clock, which host connections need.
+//! behind it, UDP and TCP through host sockets). `--dsi` puts a panel on the
+//! MIPI DSI link and prints the packets it gets, the first frame and the
+//! frames' count; `--screen-png` writes the last frame as a PNG at the end.
+//! `--psram-mb` sets the PSRAM's size (32 MB by default, 0 for none).
+//! `--realtime` keeps virtual time from running ahead of the wall clock,
+//! which host connections need.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -20,6 +25,7 @@ use std::time::{Duration, Instant};
 use defmt_decoder::{DecodeError, StreamDecoder, Table};
 use emu_net::TICK_HZ;
 use emu_net::nat::{Router, RouterConfig};
+use esp32p4_rax::devices::dsi::{DsiEvent, DsiPacket, Frame, Panel, PixelFormat};
 use esp32p4_rax::devices::emac::GenericPhy;
 use esp32p4_rax::devices::gpio::PINS;
 use esp32p4_rax::devices::i2c::{I2cEvent, Registers};
@@ -32,14 +38,19 @@ const PS_PER_S: u64 = 1_000_000_000_000;
 const I2C_BUS: usize = 1;
 /// The identifier the PHY of `--net` answers with (the IP101GRI's).
 const PHY_ID: u32 = 0x0243_0C54;
+/// The ID bytes the panel of `--dsi` answers READ_ID with.
+const PANEL_ID: [u8; 3] = [0x98, 0x81, 0x5C];
 
 struct Options {
     rom: String,
     elf: String,
     ms: u64,
     flash_mb: usize,
+    psram_mb: usize,
     i2c_regs: Vec<u8>,
     net: Option<u8>,
+    dsi: bool,
+    screen_png: Option<String>,
     realtime: bool,
     trace_gpio: bool,
     profile: bool,
@@ -48,8 +59,9 @@ struct Options {
 }
 
 fn usage() -> String {
-    "usage: run [--rom FILE] [--ms N] [--flash MB] [--i2c-regs ADDR]... [--net PHY_ADDR] \
-     [--realtime] [--trace-gpio] [--profile] [--unmodelled] [--trace-mmio] ELF"
+    "usage: run [--rom FILE] [--ms N] [--flash MB] [--psram-mb N] [--i2c-regs ADDR]... \
+     [--net PHY_ADDR] [--dsi] [--screen-png FILE] [--realtime] [--trace-gpio] [--profile] \
+     [--unmodelled] [--trace-mmio] ELF"
         .into()
 }
 
@@ -71,8 +83,11 @@ fn options() -> Result<Options, String> {
         elf: String::new(),
         ms: 1000,
         flash_mb: 16,
+        psram_mb: 32,
         i2c_regs: Vec::new(),
         net: None,
+        dsi: false,
+        screen_png: None,
         realtime: false,
         trace_gpio: false,
         profile: false,
@@ -86,6 +101,9 @@ fn options() -> Result<Options, String> {
             "--rom" => o.rom = value()?,
             "--ms" => o.ms = value()?.parse().map_err(|_| usage())?,
             "--flash" => o.flash_mb = value()?.parse().map_err(|_| usage())?,
+            "--psram-mb" => o.psram_mb = value()?.parse().map_err(|_| usage())?,
+            "--dsi" => o.dsi = true,
+            "--screen-png" => o.screen_png = Some(value()?),
             "--i2c-regs" => {
                 let address = number(&value()?).filter(|a| *a < 0x80).ok_or_else(usage)?;
                 o.i2c_regs.push(address as u8);
@@ -203,6 +221,83 @@ impl I2cLines {
     }
 }
 
+/// The names of the DCS commands the runner shows.
+fn dcs_name(command: u8) -> &'static str {
+    match command {
+        0x01 => "soft reset",
+        0x04 => "read ID",
+        0x0A => "get power mode",
+        0x0C => "get pixel format",
+        0x10 => "sleep in",
+        0x11 => "sleep out",
+        0x28 => "display off",
+        0x29 => "display on",
+        0x2A => "column address",
+        0x2B => "page address",
+        0x2C => "memory write",
+        0x36 => "address mode",
+        0x3A => "pixel format",
+        _ => "",
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A line for a packet on the DSI link.
+fn describe(p: &DsiPacket) -> String {
+    let kind = if p.is_read() { "read" } else { "write" };
+    match (p.dcs(), p.maximum_return_size()) {
+        (Some((command, params)), _) => {
+            let mut line = format!("DCS {kind} {command:#04x}");
+            let name = dcs_name(command);
+            if !name.is_empty() {
+                line += &format!(" ({name})");
+            }
+            if !params.is_empty() {
+                line += &format!(": {}", hex(params));
+            }
+            line
+        }
+        (None, Some(size)) => format!("maximum return packet size {size}"),
+        (None, None) => format!(
+            "packet type {:#04x} on channel {}: {}",
+            p.data_type,
+            p.virtual_channel,
+            hex(&p.data)
+        ),
+    }
+}
+
+fn format_name(f: PixelFormat) -> String {
+    match f {
+        PixelFormat::Rgb888 => "RGB888".into(),
+        PixelFormat::Rgb666 => "RGB666".into(),
+        PixelFormat::Rgb565 => "RGB565".into(),
+        PixelFormat::Other(n) => format!("type {n}"),
+    }
+}
+
+/// Writes `frame` as an RGBA PNG at `path`.
+fn write_png(path: &str, frame: &Frame) -> Result<(), String> {
+    let rgba = frame
+        .rgba()
+        .ok_or_else(|| format!("{}: a frame not decoded", format_name(frame.format)))?;
+    let file = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), frame.width, frame.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(|e| format!("{path}: {e}"))?;
+    writer
+        .write_image_data(&rgba)
+        .map_err(|e| format!("{path}: {e}"))
+}
+
 /// The router's time: ticks of `TICK_HZ`.
 fn ticks(ps: u64) -> u64 {
     (u128::from(ps) * u128::from(TICK_HZ) / u128::from(PS_PER_S)) as u64
@@ -214,6 +309,7 @@ fn main() -> Result<(), String> {
     let rom = std::fs::read(&o.rom).map_err(|e| format!("{}: {e}", o.rom))?;
     let mut cfg = esp32p4_rax::Config::new(rom);
     cfg.flash_size = o.flash_mb << 20;
+    cfg.psram_size = o.psram_mb << 20;
     let mut chip = Esp32p4::new(cfg, &elf)?;
     {
         let mut p = chip.periph();
@@ -227,7 +323,12 @@ fn main() -> Result<(), String> {
         if let Some(phy) = o.net {
             p.emac.phy = Some(Box::new(GenericPhy::new(phy, PHY_ID)));
         }
+        if o.dsi {
+            p.dsi.attach(Box::new(Panel::new(PANEL_ID)));
+            p.dsi.log = Some(Vec::new());
+        }
     }
+    let mut last_frame: Option<Frame> = None;
     let mut router = o.net.map(|_| Router::new(RouterConfig::default(), 0));
 
     let table = Table::parse(&elf).ok().flatten();
@@ -243,7 +344,7 @@ fn main() -> Result<(), String> {
     for _ in 0..o.ms {
         let event = chip.run_for(PS_PER_MS);
         let now_ms = chip.now() as f64 / PS_PER_MS as f64;
-        let (uart_out, usb_out, log, i2c_log, frames) = {
+        let (uart_out, usb_out, log, i2c_log, frames, dsi_log, frame) = {
             let mut p = chip.periph();
             if o.trace_gpio {
                 for (pin, level) in levels.iter_mut().enumerate() {
@@ -264,10 +365,32 @@ fn main() -> Result<(), String> {
                 p.take_log(),
                 p.i2c[I2C_BUS].log.as_mut().map(std::mem::take),
                 p.emac.take_tx_frames(),
+                p.dsi.log.as_mut().map(std::mem::take).unwrap_or_default(),
+                p.dsi.take_frame(),
             )
         };
         if let Some(events) = i2c_log {
             i2c.feed(events, now_ms);
+        }
+        for e in dsi_log {
+            match e {
+                DsiEvent::Packet(p) => println!("{now_ms:>10.3} ms  [dsi] {}", describe(&p)),
+                DsiEvent::Answer(a) => println!("{now_ms:>10.3} ms  [dsi] answer {}", hex(&a)),
+            }
+        }
+        if let Some(f) = frame {
+            if f.number == 1 && o.dsi {
+                let p = chip.periph();
+                println!(
+                    "{now_ms:>10.3} ms  [dsi] frame 1: {} x {} {} ({} on the link), {:.2} frames a second",
+                    f.width,
+                    f.height,
+                    format_name(f.format),
+                    format_name(f.link_format),
+                    p.dsi.frame_rate().unwrap_or(0.0),
+                );
+            }
+            last_frame = Some(f);
         }
         uart.feed(&uart_out, now_ms);
         usb.feed(&usb_out, now_ms);
@@ -384,6 +507,46 @@ fn main() -> Result<(), String> {
             p.emac.waiting(),
             router.connections(),
         );
+    }
+    {
+        let p = chip.periph();
+        if p.psram.size() > 0 {
+            println!(
+                "PSRAM: {} MB, {} commands to it",
+                p.psram.size() >> 20,
+                p.psram.commands
+            );
+        }
+        if o.dsi || p.dsi.packets > 0 || p.dsi.frames > 0 {
+            let rate = p.dsi.lane_bit_rate().map_or("its PLL not set".into(), |r| {
+                format!("{} Mb/s", r / 1_000_000)
+            });
+            println!(
+                "DSI: {} packets, {} frames ({}), {} underruns, {} lanes at {rate}",
+                p.dsi.packets,
+                p.dsi.frames,
+                p.dsi
+                    .frame_rate()
+                    .map_or("stopped".into(), |r| format!("{r:.2} a second")),
+                p.dsi.underruns,
+                p.dsi.lanes(),
+            );
+        }
+    }
+    if let Some(path) = &o.screen_png {
+        match &last_frame {
+            Some(f) => {
+                write_png(path, f)?;
+                println!(
+                    "frame {} ({} x {} {}) written to {path}",
+                    f.number,
+                    f.width,
+                    f.height,
+                    format_name(f.format)
+                );
+            }
+            None => println!("no frame to write to {path}"),
+        }
     }
     if o.profile {
         profile(&elf, samples);

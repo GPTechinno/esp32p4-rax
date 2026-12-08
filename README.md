@@ -2,17 +2,19 @@
 
 An emulator of the Espressif ESP32-P4 on [rax](https://github.com/HexRaysSA/rax)'s RISC-V core, as
 a library: the first high-power core, an RV32IMAFC, with its CLIC, the chip's memory map, the flash
-behind its MMU, the boot ROM, and models of its peripherals, in virtual time (picoseconds). A board
-around it reads what the firmware prints on UART0 and on the USB Serial/JTAG port, puts devices on
-the I2C buses, a PHY on the Ethernet MAC's MDIO bus and the wire behind the MAC, and reads the GPIO
-levels.
+and the PSRAM behind their MMUs, the boot ROM, and models of its peripherals, in virtual time
+(picoseconds). A board around it reads what the firmware prints on UART0 and on the USB Serial/JTAG
+port, puts devices on the I2C buses, a PHY on the Ethernet MAC's MDIO bus and the wire behind the
+MAC, a panel on the MIPI DSI link, takes the frames the DSI sends, and reads the GPIO levels.
 
 It is made to run the control-board firmware of the [nebula-miner](https://github.com/GPTechinno/nebula-miner)
 on an M5Stack CoreP4X (esp-hal 1.3, esp-rtos 0.5, embassy). Its first stage booted an esp-hal
 firmware, its log and embassy's timers on interrupts; the second adds the I2C controllers, the
 Ethernet MAC and the GPIO levels, with which that firmware switches its rails on through its I/O
-expander, takes an address by DHCP and talks to its pool. The USB OTG host and the DSI display come
-later.
+expander, takes an address by DHCP and talks to its pool; the third adds the PSRAM (32 MB of hex
+PSRAM in the package, as on the CoreP4X) and the display path: the MIPI DSI host with its D-PHY,
+the panel's commands, and the video stream that the DSI bridge fetches from a frame buffer in PSRAM
+through the DMA controller. The USB OTG host comes later.
 
 ## Booting
 
@@ -51,6 +53,11 @@ exceptions, the clocks. The options:
   [emu-net](https://github.com/GPTechinno/emu-net)'s router: DHCP (10.0.2.15), the gateway and DNS
   server 10.0.2.2 (the host's resolver behind it), UDP and TCP to the outside through host sockets,
   10.0.2.2 meaning the host itself.
+- `--dsi`: a panel on the MIPI DSI link (`devices::dsi::Panel`, READ_ID answering 98 81 5c), every
+  packet the host sends and every answer printed, then the first frame and, at the end, the
+  frames' count, rate and underruns, the lanes and their bit rate.
+- `--screen-png FILE`: the last frame the DSI sent, written as an RGBA PNG at the end.
+- `--psram-mb N`: the PSRAM's size, 4, 8, 16, 32 (the default) or 64 MB, or 0 for none.
 - `--realtime`: virtual time no faster than the wall clock, which host connections need.
 - `--trace-gpio`: the output pins' level changes.
 - `--profile`: the share of each second the core slept, and at the end where the PC was, function
@@ -78,6 +85,7 @@ exceptions, the clocks. The options:
 50 interrupts (line 3: 34, line 16: 16), 0 exceptions, 18 defmt frames (UART0 18, USB 0)
 CPU at 400 MHz (memory 200, system 200, APB 100 MHz), PC 0x4000d62a, mstatus 0x2088, MIL 0x0, MINTTHRESH 0x0
 I2C1: 3 transfers
+PSRAM: 32 MB, 0 commands to it
 ```
 
 (with `--i2c-regs 0x50`). The times on the left are those of the runner's millisecond steps; the
@@ -113,6 +121,45 @@ devenv shell -- cargo run --release --example run -- --ms 4000 --i2c-regs 0x50 -
 Ethernet: MAC 60:55:f9:00:00:07, 10 frames sent, 10 received, 0 dropped, 0 waiting; 0 connections open
 ```
 
+With the display, built with `--features display`:
+
+```sh
+devenv shell -- bash -c 'cd test-firmware && cargo build --release --features display --target-dir target/display'
+devenv shell -- cargo run --release --example run -- --ms 3000 --i2c-regs 0x50 --dsi --screen-png screen.png \
+    test-firmware/target/display/riscv32imafc-unknown-none-elf/release/esp32p4-rax-test
+```
+
+```text
+     1.000 ms  [uart0] INFO  PSRAM size: 32 MB
+     1.000 ms  [uart0] INFO  PSRAM: 32 MB at 0x48000000
+     1.000 ms  [uart0] INFO  PSRAM: first and last words read back: ok
+     2.000 ms  [dsi] DCS write 0x11 (sleep out)
+     2.000 ms  [uart0] INFO  DSI: D-PHY locked, 2 lanes at 500 Mb/s
+  ...
+   122.000 ms  [dsi] DCS write 0x3a (pixel format): 55
+   122.000 ms  [dsi] DCS write 0x2a (column address): 00 00 01 df
+   122.000 ms  [dsi] maximum return packet size 1
+   122.000 ms  [dsi] DCS read 0x0a (get power mode)
+   122.000 ms  [dsi] answer 98
+   122.000 ms  [dsi] DCS write 0x29 (display on)
+  ...
+   161.000 ms  [uart0] INFO  display: background drawn in both buffers in 39 ms
+   161.000 ms  [uart0] INFO  DSI: video mode, 480 x 480 RGB565 at 16 MHz (about 60 frames a second)
+   161.000 ms  [uart0] INFO  display: first vsync after 0 us
+   177.000 ms  [dsi] frame 1: 480 x 480 RGB565 (RGB565 on the link), 59.90 frames a second
+   177.000 ms  [uart0] INFO  display: commit 0 with the square at (0, 0), on screen after 16073 us
+   377.000 ms  [uart0] INFO  display: commit 1 with the square at (16, 0), on screen after 38 us
+  ...
+--
+3.000 s virtual in 0.36 s (8.44x real time), 21824656 instructions (61.4 MIPS), 98 % asleep
+PSRAM: 32 MB, 7 commands to it
+DSI: 6 packets, 170 frames (59.90 a second), 0 underruns, 2 lanes at 500 Mb/s
+frame 170 (480 x 480 RGB565) written to screen.png
+```
+
+The commits after the first one land just after a frame's block, the firmware's loop sleeping
+200 ms after a wait that ends with a block: 200.7 ms + 16.3 ms make 13 frames.
+
 ## A board around the chip
 
 A board drives the chip through `Esp32p4::periph()`, between runs of `run_for` (what it did is taken
@@ -129,6 +176,22 @@ in when the next run starts):
   `emac.receive(frame)` a frame for it, `emac.mac_address()`.
 - GPIO: `periph().gpio.output(pin)`, `output_enabled(pin)`, `level(pin)`, and
   `set_input(pin, high)` for the level an input reads.
+- PSRAM: `Config::psram_size` (bytes: 4, 8, 16, 32 or 64 MB, 0 for none; 32 MB by default);
+  `periph().psram.size()`, `mode_register(n)`.
+- MIPI DSI: `periph().dsi.attach(Box<dyn DsiDevice>)`, where `devices::dsi::DsiDevice` is
+  `write(&DsiPacket)` for the packets that ask no answer and `read(&DsiPacket) -> Vec<u8>` for the
+  read requests (the device's answer; none leaves the host's read FIFO empty, and the firmware
+  waiting); a `DsiPacket` has its `virtual_channel`, `data_type` and `data` (a short packet's two
+  bytes, a long one's payload), with `dcs() -> Option<(command, params)>`, `is_read()`,
+  `maximum_return_size()`. `devices::dsi::Panel::new(id)` is a generic DCS panel (sleep, display
+  on and off, pixel format, READ_ID and GET_POWER_MODE answered), its `state()` shared with the
+  board. `dsi.log = Some(Vec::new())` records the packets and answers (`DsiEvent`).
+  `dsi.take_frame() -> Option<Frame>` gives the last frame sent since the last call: `number`,
+  `time` (ps), `width`, `height`, `format` (the frame buffer's: `PixelFormat::Rgb565`, `Rgb888`,
+  ...), `link_format`, `virtual_channel`, `data` (the frame buffer's bytes), `pixel(x, y) ->
+  [r, g, b]` and `rgba() -> Vec<u8>` (RGBA8888, each colour as the link carries it). Also
+  `dsi.frames`, `dsi.underruns`, `dsi.streaming()`, `dsi.frame_rate()`, `dsi.lane_bit_rate()`,
+  `dsi.lanes()`.
 
 ## The test firmware
 
@@ -149,6 +212,16 @@ GPIO32, the PHY at MDIO address 1, its reset on GPIO52), takes an address by DHC
 gateway's port `TEST_TCP_PORT` (7777 by default), expecting it back. Both are read at build time.
 Without a PHY esp-hal's PHY initialisation waits about a second, busy, which is why `net` is not
 a default feature.
+
+With the feature `display` it starts the PSRAM (esp-hal's `psram`, its size detected), writes and
+reads back its first and last words, brings the MIPI DSI up on two lanes at 500 Mb/s (`MipiDsi`
+on `VDMA_CH0`), sends a panel's commands in command mode (sleep out, pixel format, a column
+address as a long write, GET_POWER_MODE read back, display on), draws a background of gradients
+into two 480 x 480 RGB565 frame buffers in PSRAM, starts video mode (`DsiDpi`, a 16 MHz pixel
+clock from PLL_F240M, about 60 frames a second), waits for a vsync, then five times a second moves
+a white square along the screen's edge in the back buffer, commits it and waits until the DMA
+reads it, logging each commit. The panel's read waits for an answer, so it needs a device on the
+link (the runner's `--dsi`).
 
 esp-hal is taken with its `embassy-time-05` feature: without it esp-hal's timed waits (the PHY's
 link polling every 500 ms, the I2C driver's deadlines) wake their task at once instead of arming a
@@ -172,10 +245,33 @@ about ten).
   registers showing the 136 sources; HP_SYS's CPU_INTR_FROM_CPU raise sources 79 to 82; the
   CLINT's MSIP drives line 3.
 - **Memory**: the TCM (8 KB at 0x3010_0000), the flash window (64 MB at 0x4000_0000, 1024 pages of
-  64 KB, each mapped by its MMU entry through SPI0's MMU_ITEM_INDEX and MMU_ITEM_CONTENT), the ROM
-  (128 KB at 0x4FC0_0000), the L2 memory (768 KB at 0x4FF0_0000), the LP SRAM (32 KB at
-  0x5010_8000); the non-cacheable views 0x4000_0000 higher (0x8000_0000, 0x8FF0_0000). The PSRAM
-  window (64 MB at 0x4800_0000) is reserved: an access there faults.
+  64 KB, each mapped by its MMU entry through SPI0's MMU_ITEM_INDEX and MMU_ITEM_CONTENT), the PSRAM
+  window (64 MB at 0x4800_0000, 1024 pages of 64 KB mapped by the PSRAM's own MMU through
+  PSRAM_MSPI0's MMU_ITEM_INDEX and MMU_ITEM_CONTENT: VALID bit 11, ACCESS_PSRAM bit 10, the page in
+  bits 9:0), the ROM (128 KB at 0x4FC0_0000), the L2 memory (768 KB at 0x4FF0_0000), the LP SRAM
+  (32 KB at 0x5010_8000); the non-cacheable views 0x4000_0000 higher (0x8000_0000, 0x8800_0000,
+  0x8FF0_0000). An access to an unmapped page faults, but for a data access while HP_SYS's
+  CORE_ERR_RESP_DIS turns the data bus's error response off (bit 1): it reads zero.
+- **PSRAM** (`devices::psram`): an AP Memory hex PSRAM of 32 MB by default (4 to 64 MB, or none):
+  its mode registers (MR1 the vendor, MR2 the generation, known good die and density, the others
+  as written), reached through PSRAM_MSPI1's user commands (0x4040 register read, 0xC0C0 register
+  write; CMD.USR ends at once); PSRAM_MSPI0's registers kept, its AXI FIFOs reading idle. The
+  PSRAM's bytes are read and written through the cache's window, by the core and by the DMAs.
+- **MIPI DSI** (`devices::dsi`): the host's generic interface (short and long packets sent at once
+  from GEN_HDR and the GEN_PLD_DATA payload FIFO, read requests answered by the board's device into
+  the read FIFO, CMD_PKT_STATUS), the D-PHY (up and locked, lanes in their stop state, once
+  PHY_RSTZ releases it; its registers behind the test interface, the PLL's N and M giving the lane
+  bit rate), the bridge's video stream at the DPI clock (HP_SYS_CLKRST's DPI clock source and
+  divider; HTOTAL × VTOTAL pixel clocks a frame), its VSYNC and UNDERRUN interrupts (source 86),
+  each frame's pixels taken from the DMA when its last active line is fetched and handed to the
+  board while the host is in video mode. RGB565 and RGB888 frame buffers are decoded, RGB565,
+  RGB666 and RGB888 links.
+- **DMA controller DW_GDMA** (`devices::dw_gdma`, 0x5008_1000): the channels with their linked-list
+  items (loaded on enable and after each block, written back with their valid bit cleared, an
+  invalid item tried again on the bridge's next request), the channel that feeds the DSI bridge
+  giving it a block a frame, SAR0 moving through the block as the bridge fetches it (its 8 KB FIFO
+  ahead), BLOCK_TFR_DONE and the other status bits with their enables, the interrupt (source 24),
+  enable, disable, abort and reset.
 - **Clocks**: the crystal (40 MHz), RC_FAST (20 MHz), the CPU PLL (from its analog registers,
   400 MHz until written), the root selection (LP_AON_CLKRST), the CPU, memory, system and APB
   dividers and the timer groups' clock selections (HP_SYS_CLKRST), the PLL calibrations ending at
@@ -219,15 +315,26 @@ about ten).
   at start-up; its registers keep what is written).
 - Not modelled yet: the USB OTG controllers (a register file: esp-hal's host driver, after
   GRSTCTL's AHBIDL, waits for GINTSTS.CMOD, the host mode, polling every millisecond, forever), the
-  IO MUX and the GPIO matrix beyond registers, GPIO interrupts, MIPI DSI, the DMA controllers,
-  PSRAM, the flash controller's commands (SPI1), the debug triggers (no watchpoint fires), PMP
+  IO MUX and the GPIO matrix beyond registers, GPIO interrupts, the AHB and AXI GDMAs and the 2D
+  DMA, the flash controller's commands (SPI1), the debug triggers (no watchpoint fires), PMP
   checks, the CLINT's timer, receiving on the UARTs, interrupts of the UARTs, the LP I2C (a
-  register file). The PSRAM window faults.
+  register file).
+- PSRAM: the cache's timing (none: the PSRAM answers as fast as the L2 memory), PSRAM_MSPI1's data
+  commands (the data is reached through the window), ECC, the timing calibration and the PMU's
+  LDOs (registers that keep what is written; the PSRAM's pads in IOMUX_MSPI_PIN likewise). Without
+  a PSRAM the window's pages fault once mapped.
+- MIPI DSI: commands take no time and go out in video mode as in command mode; the video packets,
+  the link's timing beyond the frame rate, the DBI interface, the host's error interrupts and
+  timeouts, the D-PHY's ULPS and loopbacks are not modelled; YUV and gray frame buffers are handed
+  over undecoded. A frame shows the frame buffer as it is when its last active line is fetched (no
+  tearing). The D-PHY's LDO (the PMU's) is a register.
+- DW_GDMA: only the transfers to the DSI bridge in linked-list mode; memory-to-memory transfers,
+  other handshaking peripherals, suspension and the other multi-block types are not modelled.
 - I2C: slave mode, clock stretching, the timeouts, arbitration and 10-bit addresses are not
   modelled.
 - Ethernet: no checksum is inserted on transmit or checked on receive (esp-hal computes the
   transmit checksums; received frames carry no extended status), no timestamps, MMC counters,
-  flow control or MAC interrupts; the DMA reads and writes the L2 memory only.
+  flow control or MAC interrupts; its DMA reaches the L2 memory and the PSRAM.
 - The MCYCLE count moves every 256 instructions, not every instruction; the CPU's fractional
   dividers and the calibration clock's divider are not applied.
 - The ROM's data tables are those of the v3.x ROM; another ROM image needs their addresses.
@@ -244,10 +351,13 @@ tools), kept out of git.
 ## References
 
 The ESP32-P4 Technical Reference Manual; the `esp32p4` PAC and esp-hal 1.3 (registers, the CLIC
-use of esp-hal and esp-riscv-rt, the I2C master and Ethernet drivers); Synopsys's DesignWare
-Ethernet MAC (GMAC) and its DMA descriptors, as the PAC and esp-hal describe them; esp32s3-rax's
-I2C model, the same controller family; Espressif's QEMU machine for the P4
-(`hw/riscv/esp32p4*.c`, `hw/misc/esp32p4_*.c`) and its ROM image.
+use of esp-hal and esp-riscv-rt, the I2C master, Ethernet, PSRAM and MIPI DSI drivers); Synopsys's
+DesignWare Ethernet MAC (GMAC) and its DMA descriptors, DesignWare MIPI DSI host and D-PHY test
+interface, and DesignWare AXI DMA controller with its linked-list items, as the PAC and esp-hal
+describe them; the MIPI DSI and DCS data types and commands; esp32s3-rax's I2C model, the same
+controller family; Espressif's QEMU machine for the P4 (`hw/riscv/esp32p4*.c`,
+`hw/misc/esp32p4_*.c`, the AP Memory PSRAM's mode registers in `hw/misc/ssi_psram.c`) and its ROM
+image.
 
 ## License
 

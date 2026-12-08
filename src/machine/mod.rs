@@ -58,10 +58,12 @@ use rax::isa::riscv::{Insn, Isa, Op, RiscVConfig, RiscVCpu, RiscVExit, Trap, dec
 use bus::Bus;
 pub use bus::{
     FLASH_WINDOW, FLASH_WINDOW_SIZE, L2MEM_BASE, L2MEM_SIZE, LP_SRAM_BASE, MMU_VALID, PAGE,
-    PSRAM_WINDOW, PSRAM_WINDOW_SIZE, ROM_BASE, ROM_SIZE, TCM_BASE, UNCACHED_OFFSET,
+    PSRAM_MMU_ACCESS_PSRAM, PSRAM_MMU_VALID, PSRAM_WINDOW, PSRAM_WINDOW_SIZE, ROM_BASE, ROM_SIZE,
+    TCM_BASE, UNCACHED_OFFSET,
 };
 
 use crate::devices::clocks::{Freqs, XTAL_HZ};
+use crate::devices::psram::{Psram, density};
 use crate::devices::{Clock, Memory, Peripherals};
 
 /// Instructions between two looks at the peripherals.
@@ -103,6 +105,8 @@ pub struct Config {
     pub rom: Vec<u8>,
     /// The flash's size, bytes.
     pub flash_size: usize,
+    /// The PSRAM's size, bytes: 4, 8, 16, 32 or 64 MB, or 0 for none.
+    pub psram_size: usize,
 }
 
 impl Config {
@@ -110,6 +114,7 @@ impl Config {
         Self {
             rom,
             flash_size: 16 << 20,
+            psram_size: 32 << 20,
         }
     }
 }
@@ -205,27 +210,63 @@ impl Decoded {
     }
 }
 
-/// The L2 memory as the DMA sees it, through the core's memory.
+/// The memory as the DMA sees it, through the core's memory: the L2 memory,
+/// and the PSRAM through its MMU.
 struct DmaMemory<'a> {
     memory: &'a mut dyn rax::isa::riscv::Memory,
 }
 
-fn in_l2mem(address: u32, len: usize) -> bool {
-    let a = if address >= L2MEM_BASE + UNCACHED_OFFSET {
+/// Whether `address..address + len` is all in the window at `base` of
+/// `size` bytes, in its cached or its non-cacheable view.
+fn within_window(address: u32, len: usize, base: u32, size: u64) -> bool {
+    let a = if address >= base + UNCACHED_OFFSET {
         address - UNCACHED_OFFSET
     } else {
         address
     };
-    a >= L2MEM_BASE && u64::from(a) + len as u64 <= u64::from(L2MEM_BASE) + L2MEM_SIZE as u64
+    a >= base && u64::from(a) + len as u64 <= u64::from(base) + size
+}
+
+fn in_l2mem(address: u32, len: usize) -> bool {
+    within_window(address, len, L2MEM_BASE, L2MEM_SIZE as u64)
+}
+
+fn in_psram(address: u32, len: usize) -> bool {
+    within_window(address, len, PSRAM_WINDOW, u64::from(PSRAM_WINDOW_SIZE))
+}
+
+/// `address..address + len` cut at the MMU's pages: (address, range in
+/// the buffer).
+fn pages(address: u32, len: usize) -> impl Iterator<Item = (u32, std::ops::Range<usize>)> {
+    let mut done = 0;
+    std::iter::from_fn(move || {
+        (done < len).then(|| {
+            let at = address + done as u32;
+            let n = ((PAGE - at % PAGE) as usize).min(len - done);
+            let piece = (at, done..done + n);
+            done += n;
+            piece
+        })
+    })
 }
 
 impl Memory for DmaMemory<'_> {
     fn read(&mut self, address: u32, buf: &mut [u8]) -> bool {
-        in_l2mem(address, buf.len()) && self.memory.read(u64::from(address), buf).is_ok()
+        if in_l2mem(address, buf.len()) {
+            return self.memory.read(u64::from(address), buf).is_ok();
+        }
+        in_psram(address, buf.len())
+            && pages(address, buf.len())
+                .all(|(at, r)| self.memory.read(u64::from(at), &mut buf[r]).is_ok())
     }
 
     fn write(&mut self, address: u32, data: &[u8]) -> bool {
-        in_l2mem(address, data.len()) && self.memory.write(u64::from(address), data).is_ok()
+        if in_l2mem(address, data.len()) {
+            return self.memory.write(u64::from(address), data).is_ok();
+        }
+        in_psram(address, data.len())
+            && pages(address, data.len())
+                .all(|(at, r)| self.memory.write(u64::from(at), &data[r]).is_ok())
     }
 }
 
@@ -266,9 +307,20 @@ impl Esp32p4 {
         if cfg.flash_size < (APP_OFFSET + PAGE) as usize || cfg.flash_size > 64 << 20 {
             return Err("the flash: from 128 KB to 64 MB".into());
         }
+        if cfg.psram_size != 0 && density(cfg.psram_size).is_none() {
+            return Err("the PSRAM: 4, 8, 16, 32 or 64 MB, or none".into());
+        }
         let clock = Arc::new(Clock::default());
-        let periph = Arc::new(Mutex::new(Peripherals::new(clock.clone())));
-        let mut bus = Bus::new(periph.clone(), clock.clone(), cfg.rom, cfg.flash_size);
+        let mut peripherals = Peripherals::new(clock.clone());
+        peripherals.psram = Psram::new(cfg.psram_size);
+        let periph = Arc::new(Mutex::new(peripherals));
+        let mut bus = Bus::new(
+            periph.clone(),
+            clock.clone(),
+            cfg.rom,
+            cfg.flash_size,
+            cfg.psram_size,
+        );
         // the RAM images: the ROM's data, then the application's segments
         let mut images = rom_data(&bus.rom);
         for (address, bytes) in &images {

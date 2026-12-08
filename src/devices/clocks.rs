@@ -1,9 +1,11 @@
 //! The clocks: HP_SYS_CLKRST (0x500E_6000), whose dividers give the CPU,
-//! memory, system and APB clocks, whose selections give the timer groups'
-//! and the I2C controllers' clocks, and whose HP_RST_EN1 holds the I2C
-//! controllers in reset; LP_AON_CLKRST (0x5011_1000), whose
-//! HP_SDMMC_EMAC_RST_CTRL holds the EMAC in reset, whose HP_CLK_CTRL picks the root of
-//! the high-power clocks and whose RESET_CAUSE tells why the chip started;
+//! memory, system and APB clocks, whose selections give the timer groups',
+//! the I2C controllers' and the MIPI DSI's clocks, whose HP_RST_EN0 holds
+//! the DMA controller DW_GDMA, the DSI bridge and the PSRAM's controllers in
+//! reset and whose HP_RST_EN1 holds the I2C controllers; LP_AON_CLKRST
+//! (0x5011_1000), whose HP_SDMMC_EMAC_RST_CTRL holds the EMAC in reset, whose
+//! HP_CLK_CTRL picks the root of the high-power clocks and whose RESET_CAUSE
+//! tells why the chip started;
 //! and the analog I2C master (LP_I2C_ANA_MST, 0x5012_4000), through which
 //! the firmware sets the PLLs up: its transfers end at once, and the
 //! registers of the analog blocks behind it keep what is written.
@@ -37,10 +39,16 @@ const PERI_CLK_CTRL11: u32 = 0x44;
 const PERI_CLK_CTRL20: u32 = 0x94;
 const PERI_CLK_CTRL21: u32 = 0x98;
 const ANA_PLL_CTRL0: u32 = 0xBC;
+const PERI_CLK_CTRL03: u32 = 0x3C;
 const HP_RST_EN0: u32 = 0xC0;
 const HP_RST_EN1: u32 = 0xC4;
 /// HP_RST_EN1's RST_EN_I2C0 and RST_EN_I2C1.
 const RST_EN_I2C: [u32; 2] = [1 << 22, 1 << 21];
+/// HP_RST_EN0's RST_EN_GDMA (the DW_GDMA), RST_EN_DUAL_MSPI_AXI and
+/// RST_EN_DUAL_MSPI_APB (the PSRAM's controllers), RST_EN_DSI_BRG.
+pub const RST_EN_GDMA: u32 = 1 << 21;
+pub const RST_EN_DUAL_MSPI: u32 = (1 << 23) | (1 << 25);
+pub const RST_EN_DSI_BRG: u32 = 1 << 26;
 /// ROOT_CLK_CTRL0's SOC_CLK_DIV_UPDATE, which clears once the new dividers
 /// apply.
 const SOC_CLK_DIV_UPDATE: u32 = 1 << 4;
@@ -89,6 +97,10 @@ pub struct Freqs {
     pub calibration: u64,
     /// The I2C controllers' clocks.
     pub i2c: [u64; 2],
+    /// The MIPI DSI's pixel clock (DPI) and the reference of its D-PHY's
+    /// PLL, 0 while gated.
+    pub dsi_dpi: u64,
+    pub dsi_phy_ref: u64,
 }
 
 impl Freqs {
@@ -211,6 +223,35 @@ impl Clocks {
             i2c_source(0) / (u64::from((ctrl10 >> 2) & 0xFF) + 1),
             i2c_source(26) / (u64::from(self.hp.get(PERI_CLK_CTRL11) & 0xFF) + 1),
         ];
+        // the MIPI DSI's clocks in PERI_CLK_CTRL03: the DPI clock's enable
+        // (7), source (6:5: 0 the crystal, 1 PLL_F240M, 2 PLL_F160M) and
+        // divider (15:8) plus one; the D-PHY PLL reference's enable (1),
+        // source (18:16: 0 the crystal, 2 the CPU PLL, 3 the system PLL, 4
+        // the MSPI PLL) and divider (26:19) plus one
+        let ctrl03 = self.hp.get(PERI_CLK_CTRL03);
+        let dsi_dpi = if ctrl03 & (1 << 7) == 0 {
+            0
+        } else {
+            let source = match (ctrl03 >> 5) & 3 {
+                0 => XTAL_HZ,
+                1 => SPLL_HZ / 2,
+                2 => SPLL_HZ / 3,
+                _ => 0,
+            };
+            source / (u64::from((ctrl03 >> 8) & 0xFF) + 1)
+        };
+        let dsi_phy_ref = if ctrl03 & (1 << 1) == 0 {
+            0
+        } else {
+            let source = match (ctrl03 >> 16) & 7 {
+                0 => XTAL_HZ,
+                2 => self.cpll(),
+                3 => SPLL_HZ,
+                4 => self.mpll(),
+                _ => 0,
+            };
+            source / (u64::from((ctrl03 >> 19) & 0xFF) + 1)
+        };
         Freqs {
             cpu,
             mem,
@@ -222,7 +263,14 @@ impl Clocks {
             ],
             calibration,
             i2c,
+            dsi_dpi,
+            dsi_phy_ref,
         }
+    }
+
+    /// Whether HP_RST_EN0 holds in reset what any of `bits` resets.
+    pub fn hp_in_reset(&self, bits: u32) -> bool {
+        self.hp.get(HP_RST_EN0) & bits != 0
     }
 
     /// Whether I2C controller `n` is held in reset.

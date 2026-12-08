@@ -20,3 +20,5 @@ goblin = "0.10"
 defmt-decoder = "1.2"
 # the runner's network: a router giving the firmware DHCP, DNS and NAT to the host
 emu-net = { git = "https://github.com/GPTechinno/emu-net", branch = "main" }
+# the runner's screenshot of the display
+png = "0.18"

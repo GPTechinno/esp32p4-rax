@@ -8,6 +8,11 @@
 //! also brings Ethernet up (RMII, the PHY at MDIO address 1, its reset on GPIO52), takes an
 //! address by DHCP, resolves `TEST_DNS_HOST` (example.com by default) and exchanges a line with
 //! a TCP service on the gateway's port `TEST_TCP_PORT` (7777 by default), which should echo it.
+//!
+//! With the `display` feature it starts the PSRAM, brings a MIPI DSI panel up on two lanes (its
+//! DCS commands, one of them a read that the panel must answer), then streams two 480 x 480
+//! RGB565 frame buffers in PSRAM in video mode, a background of gradients with a white square
+//! that moves along the screen's edge, committed five times a second.
 
 #![no_std]
 #![no_main]
@@ -244,6 +249,202 @@ mod net {
     }
 }
 
+#[cfg(feature = "display")]
+mod display {
+    use defmt::{info, warn};
+    use embassy_time::{Duration, Instant, Timer, with_timeout};
+    use esp_hal::mipi_dsi::{
+        Config as DsiConfig, DataLanes, MipiDsi,
+        dpi::{ColorFormat, DpiClockSource, DpiConfig, FrameTiming},
+    };
+    use esp_hal::peripherals::{MIPI_DSI, PSRAM, VDMA_CH0};
+    use esp_hal::psram::{Psram, PsramConfig};
+
+    const WIDTH: usize = 480;
+    const HEIGHT: usize = 480;
+    /// RGB565, two bytes a pixel.
+    const BYTES: usize = 2;
+    const FRAME: usize = WIDTH * HEIGHT * BYTES;
+    const SQUARE: usize = 64;
+    /// The time between two commits.
+    const PERIOD: Duration = Duration::from_millis(200);
+
+    /// The background: red along x, green along y, blue along the diagonal.
+    fn background(x: usize, y: usize) -> u16 {
+        let r = (x * 31 / (WIDTH - 1)) as u16;
+        let g = (y * 63 / (HEIGHT - 1)) as u16;
+        let b = ((x + y) * 31 / (WIDTH + HEIGHT - 2)) as u16;
+        (r << 11) | (g << 5) | b
+    }
+
+    fn put(fb: &mut [u8], x: usize, y: usize, pixel: u16) {
+        let at = (y * WIDTH + x) * BYTES;
+        fb[at..at + 2].copy_from_slice(&pixel.to_le_bytes());
+    }
+
+    fn fill_background(fb: &mut [u8]) {
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                put(fb, x, y, background(x, y));
+            }
+        }
+    }
+
+    /// The square at `(x0, y0)`: white, or the background under it.
+    fn square(fb: &mut [u8], (x0, y0): (usize, usize), white: bool) {
+        for y in y0..y0 + SQUARE {
+            for x in x0..x0 + SQUARE {
+                put(fb, x, y, if white { 0xFFFF } else { background(x, y) });
+            }
+        }
+    }
+
+    /// Where the square is at `step`: around the screen's edge, 16 pixels a step.
+    fn position(step: u32) -> (usize, usize) {
+        let span = (WIDTH - SQUARE) as u32;
+        let p = (step * 16) % (4 * span);
+        let (x, y) = match p / span {
+            0 => (p, 0),
+            1 => (span, p - span),
+            2 => (3 * span - p, span),
+            _ => (0, 4 * span - p),
+        };
+        (x as usize, y as usize)
+    }
+
+    #[embassy_executor::task]
+    pub async fn run(psram: PSRAM<'static>, dsi: MIPI_DSI<'static>, vdma: VDMA_CH0<'static>) {
+        let psram = Psram::new(psram, PsramConfig::default());
+        let (start, size) = psram.raw_parts();
+        info!(
+            "PSRAM: {} MB at {=usize:#x}",
+            size / (1024 * 1024),
+            start as usize
+        );
+        if size < 2 * FRAME {
+            warn!("PSRAM: too small for two frame buffers");
+            return;
+        }
+        // SAFETY: the PSRAM is ours alone, and the two frame buffers below do not overlap
+        let memory = unsafe { core::slice::from_raw_parts_mut(start, size) };
+        let last = size - 4;
+        memory[..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        memory[last..].copy_from_slice(&0x9ABC_DEF0u32.to_le_bytes());
+        let ok = memory[..4] == 0x1234_5678u32.to_le_bytes()
+            && memory[last..] == 0x9ABC_DEF0u32.to_le_bytes();
+        info!(
+            "PSRAM: first and last words read back: {}",
+            if ok { "ok" } else { "wrong" }
+        );
+
+        let mut bus = match MipiDsi::new(
+            dsi,
+            vdma,
+            DsiConfig::default()
+                .with_num_data_lanes(DataLanes::_2)
+                .with_lane_bit_rate_mbps(500.0),
+        ) {
+            Ok(bus) => bus,
+            Err(e) => {
+                warn!("DSI: {}", e);
+                return;
+            }
+        };
+        info!("DSI: D-PHY locked, 2 lanes at 500 Mb/s");
+
+        {
+            let mut dbi = bus.dbi(0);
+            let _ = dbi.write_cmd(0x11, &[]);
+            info!("DSI: sleep out (0x11)");
+            Timer::after(Duration::from_millis(120)).await;
+            let _ = dbi.write_cmd(0x3A, &[0x55]);
+            info!("DSI: pixel format (0x3a) 0x55");
+            let _ = dbi.write_cmd(0x2A, &[0x00, 0x00, 0x01, 0xDF]);
+            info!("DSI: column address (0x2a) 0..479");
+            let mut mode = [0; 1];
+            match dbi.read_cmd(0x0A, &mut mode) {
+                Ok(n) => info!("DSI: power mode (0x0a): {=[u8]:#04x}", mode[..n]),
+                Err(e) => warn!("DSI: power mode: {}", e),
+            }
+            let _ = dbi.write_cmd(0x29, &[]);
+            info!("DSI: display on (0x29)");
+        }
+
+        // SAFETY: two disjoint parts of the PSRAM, aligned to 64 bytes as the PSRAM's start is
+        let (fb0, rest) = memory.split_at_mut(FRAME);
+        let fb1 = &mut rest[..FRAME];
+        let started = Instant::now();
+        fill_background(fb0);
+        fill_background(fb1);
+        info!(
+            "display: background drawn in both buffers in {} ms",
+            started.elapsed().as_millis()
+        );
+
+        let timing = FrameTiming {
+            h_active: WIDTH as u32,
+            hsw: 10,
+            hbp: 20,
+            hfp: 20,
+            v_active: HEIGHT as u32,
+            vsw: 4,
+            vbp: 10,
+            vfp: 10,
+        };
+        let config = DpiConfig {
+            virtual_channel: 0,
+            pixel_clock_mhz: 16.0,
+            dpi_clk_src: DpiClockSource::PllF240m,
+            in_color_format: ColorFormat::Rgb565,
+            out_color_format: ColorFormat::Rgb565,
+            timing,
+        };
+        let buffers: [&'static mut [u8]; 2] = [fb0, fb1];
+        let mut dpi = match bus.dpi(config, &buffers) {
+            Ok(dpi) => dpi,
+            Err(e) => {
+                warn!("DSI: video mode: {}", e);
+                return;
+            }
+        };
+        info!("DSI: video mode, 480 x 480 RGB565 at 16 MHz (about 60 frames a second)");
+        let started = Instant::now();
+        dpi.wait_for_vsync_async().await;
+        info!(
+            "display: first vsync after {} us",
+            started.elapsed().as_micros()
+        );
+
+        // the square's last place in each buffer
+        let mut drawn: [Option<(usize, usize)>; 2] = [None, None];
+        let mut step = 0u32;
+        loop {
+            let at = position(step);
+            let back = (step % 2) as usize;
+            let fb = dpi.framebuffer_mut();
+            if let Some(old) = drawn[back].take() {
+                square(fb, old, false);
+            }
+            square(fb, at, true);
+            drawn[back] = Some(at);
+            dpi.commit();
+            let committed = Instant::now();
+            match with_timeout(Duration::from_millis(100), dpi.wait_for_commit_async()).await {
+                Ok(()) => info!(
+                    "display: commit {} with the square at ({}, {}), on screen after {} us",
+                    step,
+                    at.0,
+                    at.1,
+                    committed.elapsed().as_micros()
+                ),
+                Err(_) => warn!("display: commit {} not taken in 100 ms", step),
+            }
+            step += 1;
+            Timer::after(PERIOD).await;
+        }
+    }
+}
+
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
@@ -255,6 +456,16 @@ async fn main(spawner: Spawner) -> ! {
     info!("esp-rtos started on SYSTIMER alarm 0");
 
     spawner.spawn(heartbeat().unwrap());
+
+    #[cfg(feature = "display")]
+    spawner.spawn(
+        display::run(
+            peripherals.PSRAM,
+            peripherals.MIPI_DSI,
+            peripherals.VDMA_CH0,
+        )
+        .unwrap(),
+    );
 
     match I2c::new(
         peripherals.I2C1,
