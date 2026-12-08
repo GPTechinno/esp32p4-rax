@@ -8,9 +8,10 @@
 //! mapped through the MMU) and starts it at its entry; [`Esp32p4::run_for`]
 //! runs it. A board around the chip reads what the firmware prints on
 //! UART0 and the USB Serial/JTAG port, puts devices on the I2C buses, a
-//! PHY on the Ethernet MAC's MDIO bus and a panel on the MIPI DSI link,
-//! carries the MAC's frames, takes the frames the DSI sends, and reads the
-//! GPIO levels (see [`devices`]).
+//! PHY on the Ethernet MAC's MDIO bus, a panel on the MIPI DSI link and a
+//! USB device or hub on the full-speed USB OTG's port, carries the MAC's
+//! frames, takes the frames the DSI sends, and reads the GPIO levels (see
+//! [`devices`]).
 
 pub mod devices;
 pub mod machine;

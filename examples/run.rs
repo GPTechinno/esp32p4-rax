@@ -5,8 +5,8 @@
 //!
 //! cargo run --release --example run -- [--rom FILE] [--ms N] [--flash MB]
 //!     [--psram-mb N] [--i2c-regs ADDR]... [--net PHY_ADDR] [--dsi]
-//!     [--screen-png FILE] [--realtime] [--trace-gpio] [--unmodelled]
-//!     [--trace-mmio] ELF
+//!     [--screen-png FILE] [--usb-loopback] [--realtime] [--trace-gpio]
+//!     [--unmodelled] [--trace-mmio] ELF
 //!
 //! `--i2c-regs` puts a device of 256 byte registers at a 7-bit address on
 //! I2C1 and prints each transfer on that bus. `--net` puts a PHY at an MDIO
@@ -15,6 +15,8 @@
 //! behind it, UDP and TCP through host sockets). `--dsi` puts a panel on the
 //! MIPI DSI link and prints the packets it gets, the first frame and the
 //! frames' count; `--screen-png` writes the last frame as a PNG at the end.
+//! `--usb-loopback` puts a test device on the full-speed USB OTG's port, its
+//! VBUS on, and prints what happens on the port.
 //! `--psram-mb` sets the PSRAM's size (32 MB by default, 0 for none).
 //! `--realtime` keeps virtual time from running ahead of the wall clock,
 //! which host connections need.
@@ -29,6 +31,7 @@ use esp32p4_rax::devices::dsi::{DsiEvent, DsiPacket, Frame, Panel, PixelFormat};
 use esp32p4_rax::devices::emac::GenericPhy;
 use esp32p4_rax::devices::gpio::PINS;
 use esp32p4_rax::devices::i2c::{I2cEvent, Registers};
+use esp32p4_rax::devices::otg::Loopback;
 use esp32p4_rax::devices::usb_serial_jtag::{Chunk, Frames};
 use esp32p4_rax::{Esp32p4, Event};
 
@@ -51,6 +54,7 @@ struct Options {
     net: Option<u8>,
     dsi: bool,
     screen_png: Option<String>,
+    usb_loopback: bool,
     realtime: bool,
     trace_gpio: bool,
     profile: bool,
@@ -60,8 +64,8 @@ struct Options {
 
 fn usage() -> String {
     "usage: run [--rom FILE] [--ms N] [--flash MB] [--psram-mb N] [--i2c-regs ADDR]... \
-     [--net PHY_ADDR] [--dsi] [--screen-png FILE] [--realtime] [--trace-gpio] [--profile] \
-     [--unmodelled] [--trace-mmio] ELF"
+     [--net PHY_ADDR] [--dsi] [--screen-png FILE] [--usb-loopback] [--realtime] [--trace-gpio] \
+     [--profile] [--unmodelled] [--trace-mmio] ELF"
         .into()
 }
 
@@ -88,6 +92,7 @@ fn options() -> Result<Options, String> {
         net: None,
         dsi: false,
         screen_png: None,
+        usb_loopback: false,
         realtime: false,
         trace_gpio: false,
         profile: false,
@@ -112,6 +117,7 @@ fn options() -> Result<Options, String> {
                 let phy = number(&value()?).filter(|a| *a < 32).ok_or_else(usage)?;
                 o.net = Some(phy as u8);
             }
+            "--usb-loopback" => o.usb_loopback = true,
             "--realtime" => o.realtime = true,
             "--trace-gpio" => o.trace_gpio = true,
             "--profile" => o.profile = true,
@@ -327,6 +333,10 @@ fn main() -> Result<(), String> {
             p.dsi.attach(Box::new(Panel::new(PANEL_ID)));
             p.dsi.log = Some(Vec::new());
         }
+        if o.usb_loopback {
+            p.otg_fs.attach(Box::new(Loopback::new()));
+            p.otg_fs.set_vbus(true);
+        }
     }
     let mut last_frame: Option<Frame> = None;
     let mut router = o.net.map(|_| Router::new(RouterConfig::default(), 0));
@@ -346,6 +356,9 @@ fn main() -> Result<(), String> {
         let now_ms = chip.now() as f64 / PS_PER_MS as f64;
         let (uart_out, usb_out, log, i2c_log, frames, dsi_log, frame) = {
             let mut p = chip.periph();
+            for note in p.otg_fs.take_notes() {
+                println!("{now_ms:>10.3} ms  [otg] {note}");
+            }
             if o.trace_gpio {
                 for (pin, level) in levels.iter_mut().enumerate() {
                     let pin = pin as u32;
@@ -530,6 +543,30 @@ fn main() -> Result<(), String> {
                     .map_or("stopped".into(), |r| format!("{r:.2} a second")),
                 p.dsi.underruns,
                 p.dsi.lanes(),
+            );
+        }
+        let otg = &p.otg_fs;
+        if o.usb_loopback || otg.host_mode() {
+            println!(
+                "USB OTG (full speed): {}, port {}, {} frames, {} transactions ({} NAKed){}",
+                if otg.host_mode() {
+                    "host mode"
+                } else {
+                    "device mode"
+                },
+                if otg.port_enabled() {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                otg.frames,
+                otg.transactions,
+                otg.naks,
+                if p.otg_fs_on_first_phy() {
+                    ", on the first PHY (GPIO24, GPIO25)"
+                } else {
+                    ""
+                },
             );
         }
     }

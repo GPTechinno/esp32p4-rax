@@ -12,15 +12,16 @@
 //! ([`gpio`]), the Ethernet MAC and its DMA with the PHY on its MDIO bus
 //! ([`emac`]), the PSRAM's controllers and mode registers ([`psram`]), the
 //! MIPI DSI host, bridge and D-PHY with the device on the link and the
-//! frames they send ([`dsi`]), and the DMA controller that feeds the DSI
-//! bridge ([`dw_gdma`]). The MMUs of the flash and of the PSRAM (SPI0's
-//! and PSRAM_MSPI0's MMU registers) and the PSRAM's bytes are the bus's
-//! ([`crate::machine`]). The other peripherals (IO MUX, LP_SYS with its
-//! USB_CTRL, PMU, LP_WDT, the LP I2C, EFUSE, the USB OTG controllers, ...)
-//! are registers that keep what is written, with a few reset values (the
-//! eFuses' MAC address and wafer version: a v3.0 chip); the first access to
-//! each is reported ([`Peripherals::take_log`]), with the PC that made it,
-//! and [`Peripherals::plain_register`] reads them.
+//! frames they send ([`dsi`]), the DMA controller that feeds the DSI
+//! bridge ([`dw_gdma`]), and the full-speed USB OTG controller in host mode
+//! with what the board puts on its port ([`otg`]). The MMUs of the flash and
+//! of the PSRAM (SPI0's and PSRAM_MSPI0's MMU registers) and the PSRAM's
+//! bytes are the bus's ([`crate::machine`]). The other peripherals (IO MUX,
+//! LP_SYS with its USB_CTRL, PMU, LP_WDT, the LP I2C, EFUSE, the high-speed
+//! USB OTG controller, ...) are registers that keep what is written, with a
+//! few reset values (the eFuses' MAC address and wafer version: a v3.0
+//! chip); the first access to each is reported ([`Peripherals::take_log`]),
+//! with the PC that made it, and [`Peripherals::plain_register`] reads them.
 //!
 //! A register is 32 bits; a narrower write changes its bytes, the other
 //! bytes keeping their value (a FIFO takes the byte written).
@@ -34,6 +35,7 @@ pub mod emac;
 pub mod gpio;
 pub mod i2c;
 pub mod intmatrix;
+pub mod otg;
 pub mod psram;
 pub mod regfile;
 pub mod systimer;
@@ -53,6 +55,7 @@ use emac::Emac;
 use gpio::Gpio;
 use i2c::I2c;
 use intmatrix::{IntMatrix, Sources};
+use otg::Otg;
 use psram::Psram;
 use regfile::{RegFile, sub_read, sub_write};
 use systimer::Systimer;
@@ -102,6 +105,7 @@ pub mod source {
     pub const SYSTIMER_TARGET0: u32 = 53;
     pub const DSI_BRIDGE: u32 = 86;
     pub const ETH_MAC: u32 = 92;
+    pub const USB_FS: u32 = 103;
 }
 
 pub const CLINT: u32 = 0x2000_0000;
@@ -155,6 +159,10 @@ const CORE_ERR_RESP_DIS: u32 = HP_SYS + 0x1A4;
 const DBUS_ERR_RESP_DIS: u32 = 1 << 1;
 /// LP_SYS's USB_CTRL: which USB PHY each controller drives.
 pub const LP_SYS_USB_CTRL: u32 = LP_SYS + 0x100;
+/// USB_CTRL's SW_HW_USB_PHY_SEL (the selection from SW_USB_PHY_SEL, not
+/// from the eFuse) and SW_USB_PHY_SEL (the two controllers swapped).
+const SW_HW_USB_PHY_SEL: u32 = 1 << 0;
+const SW_USB_PHY_SEL: u32 = 1 << 1;
 
 /// The address ranges whose other registers keep what is written: the CPU's
 /// local registers, the CPU subsystem's (trace, debug assist, cache), the
@@ -168,9 +176,9 @@ const PLAIN: [(u32, u32); 3] = [
 /// The reset values of registers outside the models that a firmware reads:
 /// (address, value).
 const RESETS: &[(u32, u32)] = &[
-    // the USB OTG controllers' GRSTCTL: AHBIDL (31), their AHB master idle
+    // the high-speed USB OTG controller's GRSTCTL: AHBIDL (31), its AHB
+    // master idle
     (USB_HS + 0x10, 0x8000_0000),
-    (USB_FS + 0x10, 0x8000_0000),
     // eFuse RD_MAC_SYS0 and RD_MAC_SYS1 (15:0): the base MAC address,
     // 60:55:F9:00:00:04 (RD_MAC_SYS1 its first two bytes)
     (EFUSE + 0x44, 0xF900_0004),
@@ -208,6 +216,8 @@ pub struct Peripherals {
     pub dsi: Dsi,
     /// The DMA controller that feeds the DSI bridge.
     pub dw_gdma: DwGdma,
+    /// The full-speed USB OTG controller (USB_FS).
+    pub otg_fs: Otg,
     /// The LP timer's count latched by its UPDATE.
     lp_timer_latch: u64,
     others: RegFile,
@@ -238,6 +248,7 @@ impl Peripherals {
             psram: Psram::new(0),
             dsi: Dsi::new(),
             dw_gdma: DwGdma::new(),
+            otg_fs: Otg::new(),
             lp_timer_latch: 0,
             others: RegFile::with(RESETS),
             log: Vec::new(),
@@ -268,6 +279,7 @@ impl Peripherals {
         self.psram.reset();
         self.dsi.reset();
         self.dw_gdma.reset();
+        self.otg_fs.reset();
         self.lp_timer_latch = 0;
         self.others = RegFile::with(RESETS);
         self.set_i2c_clocks();
@@ -288,6 +300,16 @@ impl Peripherals {
     /// The value of a register outside the models (LP_SYS's USB_CTRL, ...).
     pub fn plain_register(&self, address: u32) -> u32 {
         self.others.get(address)
+    }
+
+    /// Whether the full-speed OTG drives the first full-speed PHY (GPIO24
+    /// and GPIO25), the USB Serial/JTAG then the second: LP_SYS's USB_CTRL
+    /// selecting by its SW_USB_PHY_SEL, set. Otherwise (and with the
+    /// eFuses' USB_PHY_SEL clear, as here) the OTG drives the second one
+    /// (GPIO26 and GPIO27).
+    pub fn otg_fs_on_first_phy(&self) -> bool {
+        let ctrl = self.others.get(LP_SYS_USB_CTRL);
+        ctrl & SW_HW_USB_PHY_SEL != 0 && ctrl & SW_USB_PHY_SEL != 0
     }
 
     /// Whether the data bus answers an access nothing answers without an
@@ -320,6 +342,7 @@ impl Peripherals {
         s.set(source::ETH_MAC, self.emac.irq());
         s.set(source::DW_GDMA, self.dw_gdma.irq());
         s.set(source::DSI_BRIDGE, self.dsi.irq());
+        s.set(source::USB_FS, self.otg_fs.irq());
         s
     }
 
@@ -335,6 +358,7 @@ impl Peripherals {
             a if within(a, CLIC, 0x2000) => self.clic.read(a - CLIC),
             a if within(a, CACHE, 0x1000) => self.cache.read(a - CACHE),
             a if within(a, EMAC, emac::SIZE) => self.emac.read(a - EMAC),
+            a if within(a, USB_FS, otg::SIZE) => self.otg_fs.read(a - USB_FS),
             a if within(a, DW_GDMA, 0x1000) => self.dw_gdma.read(a - DW_GDMA, now),
             a if within(a, PSRAM_MSPI0, 0x1000) => self.psram.mspi0_read(a - PSRAM_MSPI0),
             a if within(a, PSRAM_MSPI1, 0x1000) => self.psram.mspi1_read(a - PSRAM_MSPI1),
@@ -385,6 +409,7 @@ impl Peripherals {
             a if within(a, CLIC, 0x2000) => self.clic.write(a - CLIC, value),
             a if within(a, CACHE, 0x1000) => self.cache.write(a - CACHE, value),
             a if within(a, EMAC, emac::SIZE) => self.emac.write(a - EMAC, value),
+            a if within(a, USB_FS, otg::SIZE) => self.otg_fs.write(a - USB_FS, value, now),
             a if within(a, DW_GDMA, 0x1000) => self.dw_gdma.write(a - DW_GDMA, value),
             a if within(a, PSRAM_MSPI0, 0x1000) => self.psram.mspi0_write(a - PSRAM_MSPI0, value),
             a if within(a, PSRAM_MSPI1, 0x1000) => self.psram.mspi1_write(a - PSRAM_MSPI1, value),
@@ -428,6 +453,9 @@ impl Peripherals {
                 self.retime(now);
                 if self.clocks.emac_in_reset() {
                     self.emac.reset();
+                }
+                if self.clocks.usb_fs_in_reset() {
+                    self.otg_fs.reset();
                 }
             }
             a if within(a, LP_I2C_ANA_MST, 0x400) => {
@@ -550,6 +578,7 @@ impl Peripherals {
         if self.dsi.streaming() {
             self.dw_gdma.pace(self.dsi.next_fetch());
         }
+        let usb = self.otg_fs.update(now);
         let sources = self.sources();
         let lines = self.matrix.lines(&sources);
         self.clic.update(lines);
@@ -560,6 +589,7 @@ impl Peripherals {
             self.i2c[0].next_event(),
             self.i2c[1].next_event(),
             self.dsi.next_event(),
+            usb,
         ]
         .into_iter()
         .flatten()
@@ -603,6 +633,40 @@ mod tests {
 
     fn put(mem: &mut L2Memory, address: u32, value: u32) {
         assert!(mem.write(address, &value.to_le_bytes()));
+    }
+
+    #[test]
+    fn the_full_speed_otg_answers_on_its_source_and_is_reset_by_its_bit() {
+        let mut p = Peripherals::new(Arc::new(Clock::default()));
+        let mut mem = L2Memory(vec![0; 0x100]);
+        p.otg_fs.attach(Box::new(otg::Loopback::new()));
+        p.otg_fs.set_vbus(true);
+        let w = |p: &mut Peripherals, address: u32, value: u32| {
+            assert!(p.write(address, 4, value, 0));
+        };
+        // host mode, the port interrupt unmasked, the port powered
+        w(&mut p, USB_FS + 0x0C, 1 << 29);
+        w(&mut p, USB_FS + 0x18, 1 << 24);
+        w(&mut p, USB_FS + 0x08, 1);
+        w(&mut p, USB_FS + 0x440, 1 << 12);
+        assert_eq!(p.read(USB_FS + 0x14, 4, 0).map(|v| v & 1), Some(1));
+        assert!(!p.sources().get(source::USB_FS));
+        p.update(0, &mut mem);
+        assert!(p.sources().get(source::USB_FS), "a device on the port");
+        assert_eq!(p.read(USB_FS + 0x440, 4, 0).map(|v| v & 3), Some(3));
+        // the controller held in reset: back to device mode, nothing
+        // pending; what is on the port and VBUS stay
+        w(&mut p, LP_AON_CLKRST + 0x48, 1 << 3);
+        w(&mut p, LP_AON_CLKRST + 0x48, 0);
+        assert_eq!(p.read(USB_FS + 0x0C, 4, 0), Some(0));
+        assert!(!p.sources().get(source::USB_FS));
+        assert!(p.otg_fs.vbus());
+        assert!(p.otg_fs.detach().is_some());
+        // the PHYs as the firmware swaps them
+        assert!(!p.otg_fs_on_first_phy());
+        w(&mut p, LP_SYS_USB_CTRL, SW_HW_USB_PHY_SEL | SW_USB_PHY_SEL);
+        assert!(p.otg_fs_on_first_phy());
+        assert_eq!(p.read(LP_SYS_USB_CTRL, 4, 0), Some(3));
     }
 
     #[test]

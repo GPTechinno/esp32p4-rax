@@ -3,7 +3,8 @@
 //! the I2C controllers' and the MIPI DSI's clocks, whose HP_RST_EN0 holds
 //! the DMA controller DW_GDMA, the DSI bridge and the PSRAM's controllers in
 //! reset and whose HP_RST_EN1 holds the I2C controllers; LP_AON_CLKRST
-//! (0x5011_1000), whose HP_SDMMC_EMAC_RST_CTRL holds the EMAC in reset, whose
+//! (0x5011_1000), whose HP_SDMMC_EMAC_RST_CTRL holds the EMAC in reset,
+//! whose HP_USB_CLKRST_CTRL1 the full-speed USB OTG controller, whose
 //! HP_CLK_CTRL picks the root of the high-power clocks and whose RESET_CAUSE
 //! tells why the chip started;
 //! and the analog I2C master (LP_I2C_ANA_MST, 0x5012_4000), through which
@@ -59,6 +60,9 @@ const CAL_END: u32 = 0x155;
 // LP_AON_CLKRST
 const RESET_CAUSE: u32 = 0x10;
 const HP_CLK_CTRL: u32 = 0x40;
+const HP_USB_CLKRST_CTRL1: u32 = 0x48;
+/// HP_USB_CLKRST_CTRL1's RST_EN_USB_OTG11: the full-speed OTG in reset.
+const RST_EN_USB_OTG11: u32 = 1 << 3;
 const HP_SDMMC_EMAC_RST_CTRL: u32 = 0x4C;
 /// HP_SDMMC_EMAC_RST_CTRL's RST_EN_EMAC, and FORCE_NORST_EMAC which
 /// overrides it.
@@ -283,6 +287,11 @@ impl Clocks {
         self.aon.get(HP_SDMMC_EMAC_RST_CTRL) & (RST_EN_EMAC | FORCE_NORST_EMAC) == RST_EN_EMAC
     }
 
+    /// Whether the full-speed USB OTG controller is held in reset.
+    pub fn usb_fs_in_reset(&self) -> bool {
+        self.aon.get(HP_USB_CLKRST_CTRL1) & RST_EN_USB_OTG11 != 0
+    }
+
     /// HP_SYS_CLKRST.
     pub fn hp_read(&self, offset: u32) -> u32 {
         match offset {
@@ -387,5 +396,8 @@ mod tests {
         assert!(clocks.emac_in_reset());
         clocks.aon_write(HP_SDMMC_EMAC_RST_CTRL, RST_EN_EMAC | FORCE_NORST_EMAC);
         assert!(!clocks.emac_in_reset());
+        assert!(!clocks.usb_fs_in_reset());
+        clocks.aon_write(HP_USB_CLKRST_CTRL1, RST_EN_USB_OTG11);
+        assert!(clocks.usb_fs_in_reset());
     }
 }

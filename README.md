@@ -5,7 +5,8 @@ a library: the first high-power core, an RV32IMAFC, with its CLIC, the chip's me
 and the PSRAM behind their MMUs, the boot ROM, and models of its peripherals, in virtual time
 (picoseconds). A board around it reads what the firmware prints on UART0 and on the USB Serial/JTAG
 port, puts devices on the I2C buses, a PHY on the Ethernet MAC's MDIO bus and the wire behind the
-MAC, a panel on the MIPI DSI link, takes the frames the DSI sends, and reads the GPIO levels.
+MAC, a panel on the MIPI DSI link, a USB device (or a hub and its devices) on the full-speed USB
+OTG's port, takes the frames the DSI sends, and reads the GPIO levels.
 
 It is made to run the control-board firmware of the [nebula-miner](https://github.com/GPTechinno/nebula-miner)
 on an M5Stack CoreP4X (esp-hal 1.3, esp-rtos 0.5, embassy). Its first stage booted an esp-hal
@@ -14,7 +15,8 @@ Ethernet MAC and the GPIO levels, with which that firmware switches its rails on
 expander, takes an address by DHCP and talks to its pool; the third adds the PSRAM (32 MB of hex
 PSRAM in the package, as on the CoreP4X) and the display path: the MIPI DSI host with its D-PHY,
 the panel's commands, and the video stream that the DSI bridge fetches from a frame buffer in PSRAM
-through the DMA controller. The USB OTG host comes later.
+through the DMA controller; the fourth adds the full-speed USB OTG controller in host mode, on
+which that firmware enumerates a USB hub and the hashboards behind it and drives them.
 
 ## Booting
 
@@ -57,6 +59,10 @@ exceptions, the clocks. The options:
   packet the host sends and every answer printed, then the first frame and, at the end, the
   frames' count, rate and underruns, the lanes and their bit rate.
 - `--screen-png FILE`: the last frame the DSI sent, written as an RGBA PNG at the end.
+- `--usb-loopback`: a test device on the full-speed USB OTG's port, its VBUS on
+  (`devices::otg::Loopback`: VID 0x1209, PID 0x0001, one vendor interface whose bulk IN endpoint
+  sends back what its bulk OUT endpoint takes); what happens on the port is printed (`[otg]`), and
+  at the end the OTG's mode, its port, the frames and the transactions.
 - `--psram-mb N`: the PSRAM's size, 4, 8, 16, 32 (the default) or 64 MB, or 0 for none.
 - `--realtime`: virtual time no faster than the wall clock, which host connections need.
 - `--trace-gpio`: the output pins' level changes.
@@ -160,6 +166,34 @@ frame 170 (480 x 480 RGB565) written to screen.png
 The commits after the first one land just after a frame's block, the firmware's loop sleeping
 200 ms after a wait that ends with a block: 200.7 ms + 16.3 ms make 13 frames.
 
+The test firmware does not use the USB OTG. The nebula-miner's control board firmware for the
+CoreP4X (built for a pool at 10.0.2.2:3333) does: it puts the OTG on the first full-speed PHY,
+starts the host and enumerates what it finds, here the loopback device, which it leaves since it
+is not one of its hashboards:
+
+```sh
+devenv shell -- cargo run --release --example run -- --ms 3000 --i2c-regs 0x4f --net 1 --dsi \
+    --usb-loopback ../../nebula-miner/nebula-cb-p4x/target/emu/riscv32imafc-unknown-none-elf/release/nebula-cb-p4x
+```
+
+```text
+     9.000 ms  [otg] USB host: a device on the port
+   161.000 ms  [otg] USB host: port enabled, full speed
+   181.000 ms  [uart0] INFO  USB device connected, speed: Full
+   181.000 ms  [uart0] INFO  USB: a device on the root port, Full
+   184.000 ms  [uart0] INFO  Device: VID=1209 PID=0001 class=00
+   184.000 ms  [uart0] INFO  Device configured (config=1)
+   184.000 ms  [uart0] INFO  USB: 1209:0001 at 1 is not a hashboard
+  ...
+--
+3.000 s virtual in 0.42 s (7.07x real time), 20687374 instructions (48.8 MIPS), 98 % asleep
+4113 interrupts (line 3: 804, line 16: 434, line 23: 2875), 0 exceptions, 15 defmt frames (UART0 15, USB 0)
+USB OTG (full speed): host mode, port enabled, 2839 frames, 16 transactions (0 NAKed), on the first PHY (GPIO24, GPIO25)
+```
+
+(the I2C, DSI and network lines left out). The host interrupts once a frame (CLIC line 23, the
+start of frame), so the core wakes every millisecond once the port is enabled.
+
 ## A board around the chip
 
 A board drives the chip through `Esp32p4::periph()`, between runs of `run_for` (what it did is taken
@@ -192,6 +226,20 @@ in when the next run starts):
   [r, g, b]` and `rgba() -> Vec<u8>` (RGBA8888, each colour as the link carries it). Also
   `dsi.frames`, `dsi.underruns`, `dsi.streaming()`, `dsi.frame_rate()`, `dsi.lane_bit_rate()`,
   `dsi.lanes()`.
+- USB host: `periph().otg_fs.attach(Box<dyn UsbBus>)` puts what the full-speed OTG's root port
+  reaches there (`detach()` takes it off), where `devices::otg::UsbBus` is, at full speed and
+  transaction by transaction, `attached() -> bool` (a pull-up on D+), `reset()` (the port's bus
+  reset), `frame(number)` (each start of frame), `setup(address, ep, [u8; 8])`,
+  `transact_out(address, ep, &data, data1)` and `transact_in(address, ep)`, each answering a
+  `Handshake` (`Ack`, `Nak`, `Stall`, `Data(bytes, data1)`, `Timeout` for no answer): a device, or
+  a hub that routes the transactions to its devices. `otg_fs.set_vbus(on)` is the board's VBUS on
+  the port: what is there is seen only while it is on, and leaves the port when it goes off (off
+  until the board sets it). `devices::otg::Loopback` is a test device. Also
+  `otg_fs.take_notes()` (a device on the port or gone, the port enabled, a data toggle mismatch),
+  `otg_fs.host_mode()`, `otg_fs.port_enabled()`, `otg_fs.frames`, `otg_fs.transactions`,
+  `otg_fs.naks`, and `periph().otg_fs_on_first_phy()`, whether LP_SYS's USB_CTRL puts the OTG on
+  the first full-speed PHY (GPIO24 and GPIO25, the USB Serial/JTAG's by default), for a board
+  whose connector is wired there.
 
 ## The test firmware
 
@@ -303,19 +351,31 @@ about ten).
   the software reset; LP_AON_CLKRST's RST_EN_EMAC resets it. The DMA moves frames at once.
 - **GPIO** (`devices::gpio`): the output levels and enables of GPIO0 to 56 (with their W1TS and
   W1TC), the inputs reading the output of an enabled pin or the level the board gives.
+- **USB OTG, full speed** (`devices::otg`, USB_FS at 0x5004_0000, a DesignWare DWC2 core) in host
+  mode, as software drives it in slave mode: the root port (power, connect detection once a
+  frame while powered, reset, enable at full speed, disconnect), the frames (SOF every
+  millisecond, HFNUM), the 8 host channels (HCCHAR, HCSPLT, HCINT, HCINTMSK, HCTSIZ) with their
+  TX FIFOs and the shared RX FIFO (GRXSTSR, GRXSTSP and its entries: IN data, transfer done,
+  channel halted), HAINT, the TX FIFO status (the room the FIFO sizes leave, the request queues'
+  4 and 8 entries free), GINTSTS with CMOD as soon as host mode is forced, GRSTCTL's resets and
+  flushes ending at once (AHBIDL set), the interrupt (source 103). A transaction takes its bytes'
+  time at 12 Mbit/s; a non-periodic channel NAKed waits for software and is tried again at the
+  next frame, an IN channel pauses after each data packet until software enables it again, as
+  the core does in slave mode. GSNPSID, GHWCFG1 to 4 read as the chip's (8 host channels, a
+  200-word FIFO RAM). LP_AON_CLKRST's RST_EN_USB_OTG11 resets the controller; the board's side
+  (what is on its port, VBUS) stays across resets.
 - Registers that keep what is written, the first access to each reported: the other peripherals
-  (IO MUX, LP_SYS and its USB_CTRL, PMU, LP_WDT, LP_PERI, the LP I2C, EFUSE, the USB OTG
-  controllers, the second core's interrupt matrix and CLIC, ...). The eFuses read as a v3.0 chip
-  (RD_MAC_SYS2's wafer version) with the base MAC address 60:55:F9:00:00:04; the OTG controllers'
-  GRSTCTL reads with AHBIDL set, as at reset.
+  (IO MUX, LP_SYS and its USB_CTRL, PMU, LP_WDT, LP_PERI, the LP I2C, EFUSE, the high-speed USB
+  OTG controller, USB_WRAP, the second core's interrupt matrix and CLIC, ...). The eFuses read as
+  a v3.0 chip (RD_MAC_SYS2's wafer version) with the base MAC address 60:55:F9:00:00:04; the
+  high-speed OTG's GRSTCTL reads with AHBIDL set, as at reset.
 
 ## Status and known gaps
 
 - One core: the second high-power core and the LP core do not run (esp-hal parks the second core
   at start-up; its registers keep what is written).
-- Not modelled yet: the USB OTG controllers (a register file: esp-hal's host driver, after
-  GRSTCTL's AHBIDL, waits for GINTSTS.CMOD, the host mode, polling every millisecond, forever), the
-  IO MUX and the GPIO matrix beyond registers, GPIO interrupts, the AHB and AXI GDMAs and the 2D
+- Not modelled yet: the high-speed USB OTG controller (a register file, GRSTCTL with AHBIDL set),
+  the IO MUX and the GPIO matrix beyond registers, GPIO interrupts, the AHB and AXI GDMAs and the 2D
   DMA, the flash controller's commands (SPI1), the debug triggers (no watchpoint fires), PMP
   checks, the CLINT's timer, receiving on the UARTs, interrupts of the UARTs, the LP I2C (a
   register file).
@@ -332,6 +392,12 @@ about ten).
   other handshaking peripherals, suspension and the other multi-block types are not modelled.
 - I2C: slave mode, clock stretching, the timeouts, arbitration and 10-bit addresses are not
   modelled.
+- USB OTG (full speed): host mode in slave mode only: no DMA, no device mode (its registers keep
+  what is written), no low-speed device on the root port (a hub's low-speed devices would need
+  the hub's own model), no isochronous transfers, no split transactions; the FIFO RAM's limits
+  (the RX FIFO never overflows) and the request queues' use are not modelled; the PHY selection
+  is LP_SYS's register, which the board reads (`otg_fs_on_first_phy`), not a routing of the
+  pads; USB_WRAP's pad and pull settings keep what is written.
 - Ethernet: no checksum is inserted on transmit or checked on receive (esp-hal computes the
   transmit checksums; received frames carry no extended status), no timestamps, MMC counters,
   flow control or MAC interrupts; its DMA reaches the L2 memory and the PSRAM.
@@ -355,7 +421,9 @@ use of esp-hal and esp-riscv-rt, the I2C master, Ethernet, PSRAM and MIPI DSI dr
 DesignWare Ethernet MAC (GMAC) and its DMA descriptors, DesignWare MIPI DSI host and D-PHY test
 interface, and DesignWare AXI DMA controller with its linked-list items, as the PAC and esp-hal
 describe them; the MIPI DSI and DCS data types and commands; esp32s3-rax's I2C model, the same
-controller family; Espressif's QEMU machine for the P4 (`hw/riscv/esp32p4*.c`,
+controller family; Synopsys's DesignWare USB 2.0 OTG core (DWC2) in host mode as
+embassy-usb-synopsys-otg 0.5 drives it through esp-hal 1.3's `usb::otg`, and stm32h7-rax's model
+of the same core, which `devices::otg` follows; Espressif's QEMU machine for the P4 (`hw/riscv/esp32p4*.c`,
 `hw/misc/esp32p4_*.c`, the AP Memory PSRAM's mode registers in `hw/misc/ssi_psram.c`) and its ROM
 image.
 
