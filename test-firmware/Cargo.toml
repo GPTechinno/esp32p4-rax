@@ -4,7 +4,7 @@ description = "A test firmware for esp32p4-rax: esp-hal and esp-rtos with embass
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
-license = "GPL-3.0-or-later"
+license = "MIT"
 authors = ["Georges Palauqui <g.palauqui@gptechinno.com>"]
 publish = false
 
